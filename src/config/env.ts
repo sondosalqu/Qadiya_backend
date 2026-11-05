@@ -8,6 +8,8 @@ const EnvSchema = z.object({
   JWT_SECRET: z.string().min(32, "JWT_SECRET must be at least 32 characters"),
   JWT_EXPIRES_IN: z.string().default("1d"),
   CORS_ORIGINS: z.string().default("http://localhost:5173"),
+  // وين بتنحفظ صور وفيديوهات القضايا على الديسك (بتنعرض تحت /media)
+  UPLOAD_DIR: z.string().default("uploads"),
 });
 
 const parsed = EnvSchema.safeParse(process.env);

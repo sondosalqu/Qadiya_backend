@@ -158,6 +158,9 @@ describe("POST /import/commit → publish", () => {
 
   it("with images it is published, and players see it — without any solution data", T, async () => {
     await prisma.crime_scenes.updateMany({ where: { case_id: BigInt(caseId) }, data: { image_url: "https://example.test/scene.jpg" } });
+    await prisma.evidence_items.updateMany({
+      where: { case_id: BigInt(caseId), media_type: { in: ["image", "video"] } }, data: { file_url: "https://example.test/evidence.bin" },
+    });
     const r = await request(app).post(`/api/admin/cases/${caseId}/publish`).set(auth(admin));
     expect(r.status).toBe(200);
 

@@ -646,6 +646,7 @@ model social_posts {
   posted_at                                               DateTime?          @db.Timestamptz(6)
   location                                                String?            @db.VarChar(200)
   is_hidden_initially                                     Boolean            @default(false)
+  code                                                    String?            @db.VarChar(20)
   findings                                                findings[]
   image_regions                                           image_regions[]
   lab_comparisons_lab_comparisons_a_post_idTosocial_posts lab_comparisons[]  @relation("lab_comparisons_a_post_idTosocial_posts")
@@ -655,6 +656,7 @@ model social_posts {
   persons                                                 persons            @relation(fields: [person_id, case_id], references: [person_id, case_id], onDelete: Cascade, onUpdate: NoAction)
   unlock_rules                                            unlock_rules[]
 
+  @@unique([case_id, code], map: "uq_post_code")
   @@index([person_id], map: "ix_posts_person")
 }
 

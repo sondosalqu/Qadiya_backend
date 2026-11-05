@@ -1,6 +1,7 @@
 import type { Request, Response } from "express";
 import * as importService from "../services/case-import.service.js";
-import { caseIdParamSchema, extractionBodySchema } from "../validators/admin-cases.validator.js";
+import * as mediaService from "../services/case-media.service.js";
+import { caseIdParamSchema, extractionBodySchema, mediaSlotParamsSchema } from "../validators/admin-cases.validator.js";
 
 export async function previewImport(req: Request, res: Response) {
   const result = await importService.previewCase(req.file!.buffer);   // uploadDocx تأكد إنه في ملف
@@ -26,5 +27,27 @@ export async function publishCase(req: Request, res: Response) {
 export async function deleteCase(req: Request, res: Response) {
   const { caseId } = caseIdParamSchema.parse(req.params);
   await importService.deleteDraft(caseId);
+  res.status(204).end();
+}
+
+// ---------- media ----------
+export async function listMedia(req: Request, res: Response) {
+  const { caseId } = caseIdParamSchema.parse(req.params);
+  res.json({ slots: await mediaService.listSlots(caseId) });
+}
+
+export async function uploadMediaBulk(req: Request, res: Response) {
+  const { caseId } = caseIdParamSchema.parse(req.params);
+  res.json(await mediaService.uploadBulk(caseId, req.files as Express.Multer.File[]));   // uploadMediaFiles تأكد إنه في ملفات
+}
+
+export async function uploadMedia(req: Request, res: Response) {
+  const { caseId, target, id } = mediaSlotParamsSchema.parse(req.params);
+  res.json(await mediaService.uploadOne(caseId, target, id, req.file!));
+}
+
+export async function deleteMedia(req: Request, res: Response) {
+  const { caseId, target, id } = mediaSlotParamsSchema.parse(req.params);
+  await mediaService.removeOne(caseId, target, id);
   res.status(204).end();
 }

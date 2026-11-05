@@ -5,6 +5,8 @@ import { DocxReadError } from "../importer/read-docx.js";
 import { extractionSchema, importReadyExtractionSchema, type Extraction } from "../importer/schema.js";
 import { dayOf, toIso } from "../importer/util/dates.js";
 import type { Prisma } from "../generated/prisma/client.js";
+import { mediaUrlsOf } from "./case-media.service.js";
+import { removeUrls } from "./storage.service.js";
 
 /* =====================================================================
    استيراد قضية من ملف Word (للأدمن)
@@ -275,6 +277,7 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
       data: {
         case_id: caseId, person_id: pid(p.author), platform: p.platform, caption: p.caption,
         posted_at: date(p.posted_at), location: p.location, is_hidden_initially: p.hidden,
+        code: p.key,                                    // POST-01 → صورته post_01.jpg (v4.5)
       },
       select: { post_id: true },
     });
@@ -363,13 +366,18 @@ export async function publishCase(caseId: bigint) {
     select: {
       publish_status: true,
       crime_scenes: { where: { image_url: null }, select: { title: true } },
+      // دليل صورة أو فيديو بدون ملف
+      evidence_items: { where: { origin_type: "police", media_type: { in: ["image", "video"] }, file_url: null }, select: { code: true, title: true, media_type: true } },
       case_solutions: { select: { _count: { select: { solution_culprits: true, solution_timeline: true } } } },
     },
   });
   if (!found) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
   if (found.publish_status !== "draft") throw new HttpError(409, "Only a draft case can be published", "NOT_A_DRAFT");
 
-  const problems: string[] = found.crime_scenes.map((s) => `scene ${s.title} has no image`);
+  const problems: string[] = [
+    ...found.crime_scenes.map((s) => `scene ${s.title} has no image`),
+    ...found.evidence_items.map((e) => `evidence ${e.code} ${e.title} has no ${e.media_type === "video" ? "video" : "image"}`),
+  ];
   const sol = found.case_solutions;
   if (!sol) problems.push("the case has no solution");
   else {
@@ -387,5 +395,7 @@ export async function deleteDraft(caseId: bigint) {
   const found = await prisma.cases.findUnique({ where: { case_id: caseId }, select: { publish_status: true } });
   if (!found) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
   if (found.publish_status !== "draft") throw new HttpError(409, "A published case cannot be deleted", "NOT_A_DRAFT");
+  const files = await mediaUrlsOf(caseId);
   await prisma.cases.delete({ where: { case_id: caseId } });
+  await removeUrls(files);                              // صورها وفيديوهاتها كمان
 }
