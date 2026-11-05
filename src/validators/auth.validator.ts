@@ -3,6 +3,7 @@ import { z } from "zod";
 export const loginSchema = z.object({
   login: z.string().trim().min(1, "Email or username is required"),
   password: z.string().min(1, "Password is required"),
+  rememberMe: z.boolean().optional(),
 });
 export const registerSchema = z.object({
   full_name: z.string().trim().min(2, "Name is too short").max(120),

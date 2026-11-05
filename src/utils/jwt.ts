@@ -6,10 +6,10 @@ export interface TokenPayload {
   role: "investigator" | "admin";
 }
 
-// إنشاء الـtoken (بالـLogin)
-export function signToken(payload: TokenPayload): string {
+// إنشاء الـtoken (بالـLogin). expiresIn اختياري، غير هيك بياخد JWT_EXPIRES_IN
+export function signToken(payload: TokenPayload, expiresIn: string = env.JWT_EXPIRES_IN): string {
   return jwt.sign(payload, env.JWT_SECRET, {
-    expiresIn: env.JWT_EXPIRES_IN as jwt.SignOptions["expiresIn"],
+    expiresIn: expiresIn as jwt.SignOptions["expiresIn"],
   });
 }
 

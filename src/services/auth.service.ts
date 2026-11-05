@@ -4,14 +4,18 @@ import { signToken } from "../utils/jwt.js";
 import { HttpError } from "../utils/HttpError.js";
 import type { LoginInput, RegisterInput } from "../validators/auth.validator.js";
 
+// مدة الـtoken لما المستخدم يختار Remember Me
+const REMEMBER_ME_EXPIRES_IN = "30d";
+
 // الرد المشترك للـLogin والـSign up
-function buildAuthResponse(user: {
-  user_id: bigint; full_name: string; username: string; email: string; role: string;
-}) {
-  const token = signToken({
-    sub: user.user_id.toString(),
-    role: user.role as "investigator" | "admin",
-  });
+function buildAuthResponse(
+  user: { user_id: bigint; full_name: string; username: string; email: string; role: string },
+  expiresIn?: string,
+) {
+  const token = signToken(
+    { sub: user.user_id.toString(), role: user.role as "investigator" | "admin" },
+    expiresIn,
+  );
   return {
     token,
     user: {
@@ -48,7 +52,7 @@ export async function register(data: RegisterInput) {
   return buildAuthResponse(user);
 }
 
-export async function login({ login, password }: LoginInput) {
+export async function login({ login, password, rememberMe }: LoginInput) {
   const user = await prisma.users.findFirst({
     where: { OR: [{ email: login.toLowerCase() }, { username: login }] },
   });
@@ -63,7 +67,8 @@ export async function login({ login, password }: LoginInput) {
     data: { last_login_at: new Date() },
   });
 
-  return buildAuthResponse(user);
+  // Remember Me → 30 يوم، غير هيك JWT_EXPIRES_IN (يوم واحد)
+  return buildAuthResponse(user, rememberMe ? REMEMBER_ME_EXPIRES_IN : undefined);
 }
 
 export async function getMe(userId: bigint) {
