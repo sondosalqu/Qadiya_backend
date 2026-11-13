@@ -41,6 +41,14 @@ export function createApp() {
     res.json({ status: "ok", database: "connected", time: new Date().toISOString() });
   });
 
+  // ملفات ميار (findings، enhance، seeds) بمفاتيح تحت /uploads. و /media تبعي. الاثنين لحد ما نوحّد (المرحلة 5)
+  app.use(
+    "/uploads",
+    express.static("uploads", {
+      setHeaders: (res) => res.set("Cross-Origin-Resource-Policy", "cross-origin"),
+    }),
+  );
+
   app.use("/api", apiRouter);
   app.use(notFoundHandler); 
   app.use(errorHandler);     

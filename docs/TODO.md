@@ -50,6 +50,26 @@ Things that must be done before they become a problem. Each item says why and wh
   email in the same few minutes could keep a password on that account if the owner then enters the code.
   To close it, keep the registration details aside until the code is confirmed.
 
+## Lessons
+
+- **SQL that changes the shared Neon database runs with `psql` directly, and its checks are inside the SQL itself**
+  (a `DO` block with `RAISE EXCEPTION` when a count is not the expected one, or `GET DIAGNOSTICS` + `RAISE`).
+  Not through a script that splits the statements: on 2026-11-14 such a script sent the last UPDATE and the file's
+  `COMMIT` as one request, so the transaction was committed before the script's own count check could roll it back.
+- **Tests that write never run on the shared database.** On 2026-11-14 a test run with `-t` left `caseId`
+  undefined; Prisma drops an `undefined` filter, so `updateMany({ where: { case_id: caseId } })` changed every case.
+  The data was put back from a Neon restore branch. Now `tests/api` only runs on `TEST_DATABASE_URL`
+  (the Neon branch `test`) and refuses the endpoints of `DATABASE_URL` and `RESTORE_DATABASE_URL`
+  (`tests/api/test-database.ts`), and a filter on an id that may be missing goes through a guard (`ours()`).
+
+## Before the hand-in
+
+- [ ] **Hidden files must come from an endpoint that checks access, not from the open `/uploads`.**
+  A file of a hidden item (Part B), or of an exhibit inside a locked device, can be opened by anyone who
+  has its link, because `/uploads` (and `/media`) are served without any check. The seed files have names
+  that can be guessed (`test-usb/page_1.png`). Serve these files through an endpoint that checks the
+  player's unlocks (`progress_unlocks`) before sending the file.
+
 ## Before the deploy
 
 - [ ] **Move file storage to a cloud service (Cloudinary or Cloudflare R2).**

@@ -19,6 +19,12 @@ let userId: bigint;
 let admin: string;
 let extraction: any;
 let caseId: bigint;
+// the case this file made. Never undefined in a where: Prisma drops an undefined filter, and the
+// update would then reach every case in the shared database (that happened once with -t).
+const ours = () => {
+  if (typeof caseId !== "bigint") throw new Error("The commit test did not run: no case of ours to change");
+  return caseId;
+};
 const auth = () => ({ Authorization: `Bearer ${admin}` });
 const publish = () => request(app).post(`/api/admin/cases/${caseId}/publish`).set(auth());
 
@@ -54,35 +60,35 @@ describe("commit with containers", () => {
   });
 
   it("people get their code, and every display_order starts at 1", T, async () => {
-    const people = await prisma.persons.findMany({ where: { case_id: caseId }, orderBy: { display_order: "asc" }, select: { code: true, display_order: true } });
+    const people = await prisma.persons.findMany({ where: { case_id: ours() }, orderBy: { display_order: "asc" }, select: { code: true, display_order: true } });
     expect(people.map((p) => p.code)).toEqual(extraction.persons.map((p: any) => p.key));
     expect(people.map((p) => p.display_order)).toEqual(people.map((_, i) => i + 1));
     for (const table of ["evidence_items", "statements", "crime_scenes", "police_reports"] as const) {
-      const first = await (prisma[table] as any).findFirst({ where: { case_id: caseId }, orderBy: { display_order: "asc" }, select: { display_order: true } });
+      const first = await (prisma[table] as any).findFirst({ where: { case_id: ours() }, orderBy: { display_order: "asc" }, select: { display_order: true } });
       expect(first?.display_order ?? 1, table).toBe(1);
     }
   });
 
   it("each container is one clue: its code, the exhibit's title, the exhibit itself; a clue_candidate with that code is the same clue", T, async () => {
     const clue = async (code: string) => prisma.clues.findFirstOrThrow({
-      where: { case_id: caseId, code }, select: { clue_id: true, title: true, evidence_items: { select: { code: true, title: true } } },
+      where: { case_id: ours(), code }, select: { clue_id: true, title: true, evidence_items: { select: { code: true, title: true } } },
     });
     const diary = await clue("BOOK-DIARY-01");
     expect(diary.evidence_items?.code).toBe("E-06");
     expect(diary.title).toBe(diary.evidence_items?.title);
-    expect(await prisma.clues.count({ where: { case_id: caseId, code: "BOOK-DIARY-01" } })).toBe(1);
+    expect(await prisma.clues.count({ where: { case_id: ours(), code: "BOOK-DIARY-01" } })).toBe(1);
     // its importance (from the clue_candidate with the same code) is in the solution
-    const imp = await prisma.solution_clues.findUniqueOrThrow({ where: { case_id_clue_id: { case_id: caseId, clue_id: diary.clue_id } } });
+    const imp = await prisma.solution_clues.findUniqueOrThrow({ where: { case_id_clue_id: { case_id: ours(), clue_id: diary.clue_id } } });
     expect(imp.importance).toBe("supporting");
 
     const cctv = await clue("CCTV-CAM-01");
     expect(cctv.evidence_items?.code).toBe("E-02");
-    expect(await prisma.solution_clues.count({ where: { case_id: caseId, clue_id: cctv.clue_id } })).toBe(0);    // not in the solution
+    expect(await prisma.solution_clues.count({ where: { case_id: ours(), clue_id: cctv.clue_id } })).toBe(0);    // not in the solution
   });
 
   it("an exhibit Found In a container points to its clue, and keeps its place in collected_location", T, async () => {
     const e = await prisma.evidence_items.findMany({
-      where: { case_id: caseId, code: { in: ["E-07", "E-03", "E-01"] } },
+      where: { case_id: ours(), code: { in: ["E-07", "E-03", "E-01"] } },
       select: { code: true, collected_location: true, clues_evidence_items_container_clue_idToclues: { select: { code: true } } },
     });
     const by = new Map(e.map((x) => [x.code, x]));
@@ -93,7 +99,7 @@ describe("commit with containers", () => {
   });
 
   it("no clue is made for the other exhibits: only the containers and the clue_candidates", T, async () => {
-    const codes = (await prisma.clues.findMany({ where: { case_id: caseId }, select: { code: true } })).map((c) => c.code).sort();
+    const codes = (await prisma.clues.findMany({ where: { case_id: ours() }, select: { code: true } })).map((c) => c.code).sort();
     const expected = new Set<string>([...extraction.containers.map((c: any) => c.key), ...extraction.clue_candidates.map((c: any) => c.key)]);
     expect(codes).toEqual([...expected].sort());
   });
@@ -102,20 +108,20 @@ describe("commit with containers", () => {
 describe("publish with containers", () => {
   beforeAll(async () => {
     // the files publish already requires (scenes, image and video exhibits)
-    await prisma.crime_scenes.updateMany({ where: { case_id: caseId }, data: { image_url: "/media/scene.jpg" } });
-    await prisma.evidence_items.updateMany({ where: { case_id: caseId, media_type: { in: ["image", "video"] } }, data: { file_url: "/media/file.bin" } });
+    await prisma.crime_scenes.updateMany({ where: { case_id: ours() }, data: { image_url: "/media/scene.jpg" } });
+    await prisma.evidence_items.updateMany({ where: { case_id: ours(), media_type: { in: ["image", "video"] } }, data: { file_url: "/media/file.bin" } });
   }, 60_000);
 
   it("a CCTV system with no video in it is an error", T, async () => {
-    await prisma.evidence_items.updateMany({ where: { case_id: caseId, code: "E-03" }, data: { container_clue_id: null } });
+    await prisma.evidence_items.updateMany({ where: { case_id: ours(), code: "E-03" }, data: { container_clue_id: null } });
     const r = await publish();
     expect(r.status).toBe(422);
     expect(r.body.problems).toContain("CCTV CCTV-CAM-01 has no video in it");
   });
 
   it("with its video it publishes; containers without a region and hidden items without an unlock rule are only warnings", T, async () => {
-    const cctv = await prisma.clues.findFirstOrThrow({ where: { case_id: caseId, code: "CCTV-CAM-01" }, select: { clue_id: true } });
-    await prisma.evidence_items.updateMany({ where: { case_id: caseId, code: "E-03" }, data: { container_clue_id: cctv.clue_id } });
+    const cctv = await prisma.clues.findFirstOrThrow({ where: { case_id: ours(), code: "CCTV-CAM-01" }, select: { clue_id: true } });
+    await prisma.evidence_items.updateMany({ where: { case_id: ours(), code: "E-03" }, data: { container_clue_id: cctv.clue_id } });
 
     const r = await publish();
     expect(r.status).toBe(200);

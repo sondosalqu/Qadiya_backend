@@ -15,6 +15,9 @@ const EnvSchema = z.object({
   SMTP_PORT: z.coerce.number().int().positive().default(465),
   SMTP_USER: z.string().optional(),
   SMTP_PASS: z.string().optional(),
+  // خدمة الـAI (Python) ورابط السيرفر اللي بتنبني منه روابط الملفات (toPublicUrl)
+  AI_SERVICE_URL: z.string().url().default("http://localhost:8000"),
+  PUBLIC_BASE_URL: z.string().url().default("http://localhost:4000"),
 });
 
 const parsed = EnvSchema.safeParse(process.env);
