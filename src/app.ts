@@ -23,8 +23,14 @@ export function createApp() {
     (_req, res, next) => { res.setHeader("Cross-Origin-Resource-Policy", "cross-origin"); next(); },
     express.static(uploadDir, { index: false, dotfiles: "deny", maxAge: "7d" }),     // ملف مش موجود → 404 العادي
   );
-  // بس الـorigins اللي بـCORS_ORIGINS (مفصولة بفاصلة)
-  app.use(cors({ origin: env.CORS_ORIGINS.split(",").map((o) => o.trim()) }));
+  // بس الـorigins اللي بـCORS_ORIGINS (مفصولة بفاصلة).
+  // وقت التطوير كمان أي عنوان على الشبكة المحلية، لأنه IP الجهاز بيتغيّر (مش بالـproduction)
+  const origins = env.CORS_ORIGINS.split(",").map((o) => o.trim());
+  const localNetwork = /^https?:\/\/(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?::\d+)?$/;
+  app.use(cors({
+    origin: (origin, done) =>
+      done(null, !origin || origins.includes(origin) || (env.NODE_ENV !== "production" && localNetwork.test(origin))),
+  }));
   // القضية المستوردة كاملة (validate / commit) ممكن تكون أكبر من 1mb
   app.use("/api/admin/cases/import", express.json({ limit: "10mb" }));
   app.use(express.json({ limit: "1mb" }));

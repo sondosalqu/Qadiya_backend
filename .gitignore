@@ -4,3 +4,6 @@ dist/
 uploads/
 src/generated/
 *.log
+# temporary files
+cache/
+*.extraction.json
