@@ -39,6 +39,7 @@ export interface EvidenceOut {
   description: string | null;
   collected_at: string | null;
   collected_location: string | null;
+  found_in: string | null;              // the exhibit it is stored in ("Found In" column): files in a laptop, pages of a diary
   description_parts: { text: string; source: string; hidden: boolean }[];   // every piece, with where it came from
   associated_person: string | null;     // never guessed by the algorithm ("only if proven")
   expected_file: string | null;         // name to upload, e.g. "E-13.mp4" — NOT a stored file
@@ -69,7 +70,7 @@ const TYPE_WORDS: [MediaType, RegExp][] = [
   ["image", /\b(image|photo|photograph|picture|screenshot|jpg|png)\b/i],
   // plain "records" is paper (bank, sales, medical); electronic records name their source ("call", "phone", "server", "log")
   ["digital", /\b(digital|log|logs|phone|call|usb|data|electronic|server|file|files)\b/i],
-  ["document", /\b(document|receipt|report|letter|note|catalog|catalogue|page|book|paper|guestbook|ticket|policy|invoice|transfer|statement of account|agreement|contract|loan|will|deed|records?|bank|financial)\b/i],
+  ["document", /\b(document|records?|bank|financial|receipt|report|letter|note|catalog|catalogue|page|book|paper|guestbook|ticket|policy|invoice|transfer|statement of account|agreement|contract|loan|will|deed)\b/i],
   ["object", /\b(object|physical|item|weapon|fibers?|fibres?|powder|glass|glasses|watch|statuette)\b/i],
 ];
 // a field that is ONLY a type word ("Object", "Digital evidence", "Video") — used to recognise list lines
@@ -130,7 +131,8 @@ export function parseEvidence(split: SplitResult, year: number | null): Evidence
         desc: { words: ["Description", "Item Description", "Details"], required: true },
         type: { words: ["Type", "Media", "Media Type", "Kind", "Category"] },
         collected: { words: ["Collected", "Collected At", "Time Collected", "Date Collected", "Time", "Time Seized", "Seized", "Recovered", "Seized At"] },
-        location: { words: ["Location", "Found At", "Collected From", "Place", "Seized From", "Found In", "Recovered From"] },
+        location: { words: ["Location", "Found At", "Collected From", "Place", "Seized From", "Recovered From"] },
+        inside: { words: ["Found In", "Inside", "Contained In", "Inside Exhibit", "Stored In", "Part Of"] },
       });
       if (!t) continue;
       for (const row of t.rows) {
@@ -142,9 +144,14 @@ export function parseEvidence(split: SplitResult, year: number | null): Evidence
         if (!mt.sure)
           issues.push({ level: "warning", code: "GUESSED_MEDIA_TYPE",
             message: `${key}: type not given; "${mt.type}" was guessed from the description.`, location: loc(d) });
+        // "Found In": an exhibit code = the thing it is stored in (a laptop, a diary, a CCTV system);
+        // any other text is only a place, kept as the location
+        const insideCell = cellOf(row, t.col.inside);
+        const foundIn = insideCell ? normCode(insideCell, true) : null;
         create({
           key, title, media_type: mt.type, description: null, collected_at: when?.iso ?? null,
-          collected_location: cellOf(row, t.col.location), description_parts: [], associated_person: null, expected_file: null,
+          collected_location: cellOf(row, t.col.location) ?? (foundIn ? null : insideCell), found_in: foundIn,
+          description_parts: [], associated_person: null, expected_file: null,
           hidden: d.part === "B", source: docRef(d), confidence: mt.sure ? 1 : 0.8,
         }, loc(d));
       }
@@ -169,7 +176,7 @@ export function parseEvidence(split: SplitResult, year: number | null): Evidence
       if (!title) continue;
       create({
         key, title, media_type: mediaTypeOf(cells[typeIdx], title).type, description: null, collected_at: when?.iso ?? null,
-        collected_location: rest.slice(1).join(", ") || null, description_parts: [], associated_person: null, expected_file: null,
+        collected_location: rest.slice(1).join(", ") || null, found_in: null, description_parts: [], associated_person: null, expected_file: null,
         hidden: d.part === "B", source: docRef(d), confidence: 0.9,
       }, loc(d));
     }
@@ -189,7 +196,7 @@ export function parseEvidence(split: SplitResult, year: number | null): Evidence
         const title = stripLeadingCode(exhibitField) || d.title;
         const mt = mediaTypeOf(null, `${title} ${d.kind}`);
         create({ key, title, media_type: d.kind === "digital_report" ? "digital" : mt.type, description: null,
-                 collected_at: null, collected_location: null, description_parts: [], associated_person: null, expected_file: null,
+                 collected_at: null, collected_location: null, found_in: null, description_parts: [], associated_person: null, expected_file: null,
                  hidden: d.part === "B", source: docRef(d), confidence: 0.8 }, loc(d));
       }
       enrich(key, body, d);
@@ -208,7 +215,7 @@ export function parseEvidence(split: SplitResult, year: number | null): Evidence
         if (!fromTitle)
           issues.push({ level: "warning", code: "GUESSED_MEDIA_TYPE",
             message: `${key}: neither a type nor a type word in "${title}"; "${mt.type}" was guessed from its document "${d.title}".`, location: loc(d, s.title) });
-        create({ key, title, media_type: mt.type, description: null, collected_at: null, collected_location: null,
+        create({ key, title, media_type: mt.type, description: null, collected_at: null, collected_location: null, found_in: null,
                  description_parts: [], associated_person: null, expected_file: null, hidden: d.part === "B", source: docRef(d), confidence: 0.8 },
                loc(d, s.title));
       }

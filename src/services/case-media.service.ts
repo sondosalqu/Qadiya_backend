@@ -7,7 +7,7 @@ import { removeUrls, storage } from "./storage.service.js";
    صور وفيديوهات القضية (للأدمن، بعد Save as draft وقبل Publish)
 
    كل خانة إلها اسم متوقع محسوب من الـcode (ما في عمود للأسامي):
-     cover.jpg · P-02.jpg (حسب الترتيب) · E-03.jpg / E-03.mp4
+     cover.jpg · P-02.jpg (persons.code) · E-03.jpg / E-03.mp4
      scene_<code>.jpg · post_01.jpg (من POST-01)
    ===================================================================== */
 
@@ -43,7 +43,7 @@ export async function listSlots(caseId: bigint): Promise<MediaSlot[]> {
     where: { case_id: caseId },
     select: {
       case_number: true, title: true, cover_image_url: true,
-      persons_persons_case_idTocases: { orderBy: { display_order: "asc" }, select: { person_id: true, full_name: true, display_order: true, photo_url: true, is_hidden_initially: true } },
+      persons_persons_case_idTocases: { orderBy: [{ display_order: "asc" }, { person_id: "asc" }], select: { person_id: true, code: true, full_name: true, photo_url: true, is_hidden_initially: true } },
       crime_scenes: { orderBy: { display_order: "asc" }, select: { scene_id: true, code: true, title: true, image_url: true, is_hidden_initially: true } },
       evidence_items: { where: { origin_type: "police" }, orderBy: { display_order: "asc" }, select: { evidence_id: true, code: true, title: true, media_type: true, file_url: true, thumbnail_url: true, is_hidden_initially: true } },
       social_posts: { orderBy: { post_id: "asc" }, select: { post_id: true, code: true, image_url: true, is_hidden_initially: true, persons: { select: { full_name: true } } } },
@@ -55,11 +55,11 @@ export async function listSlots(caseId: bigint): Promise<MediaSlot[]> {
     target: "cover", id: String(caseId), code: null, label: `${c.case_number} — ${c.title}`, expected: "cover.jpg",
     accepts: ["image"], required: false, hidden: false, url: c.cover_image_url, thumbnail_url: null,
   }];
-  for (const p of c.persons_persons_case_idTocases) {
-    const code = `P-${pad2(p.display_order + 1)}`;
+  c.persons_persons_case_idTocases.forEach((p, i) => {
+    const code = p.code ?? `P-${pad2(i + 1)}`;          // persons.code (v4.7); a person without one: its place in the list
     slots.push({ target: "person", id: String(p.person_id), code, label: p.full_name, expected: `${code}.jpg`,
                  accepts: ["image"], required: false, hidden: p.is_hidden_initially, url: p.photo_url, thumbnail_url: null });
-  }
+  });
   for (const s of c.crime_scenes)
     slots.push({ target: "scene", id: String(s.scene_id), code: s.code, label: s.title, expected: s.code ? `scene_${s.code}.jpg` : null,
                  accepts: ["image"], required: true, hidden: s.is_hidden_initially, url: s.image_url, thumbnail_url: null });

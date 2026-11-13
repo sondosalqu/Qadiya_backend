@@ -18,7 +18,10 @@ export const evidenceKey = z.string().regex(/^E-\d{2,}$/, "Evidence key must loo
 export const sceneKey = z.string().regex(/^[a-z0-9_]+$/, "Scene key must look like main_hall");
 export const statementKey = z.string().regex(/^S\d{2,}$/, "Statement key must look like S01");
 export const postKey = z.string().regex(/^POST-\d{2,}$/, "Post key must look like POST-01");
-export const clueKey = z.string().regex(/^CL-[A-Z0-9-]+$/, "Clue key must look like CL-E15");
+// CL- = an ordinary clue; DEV- / DOC- / BOOK- / CCTV- = a container the player opens (its type decides the
+// viewer in the game). TV- and CAM- are reserved for viewers that are not built yet.
+export const clueKey = z.string().regex(/^(CL|DEV|DOC|BOOK|CCTV|TV|CAM)-[A-Z0-9-]+$/, "Clue key must look like CL-E15 or DEV-LAPTOP-01");
+export const containerKey = z.string().regex(/^(DEV|DOC|BOOK|CCTV)-[A-Z]+-\d{2,}$/, "Container key must look like DEV-LAPTOP-01");
 export const regionKey = z.string().regex(/^R-\d{2,}$/, "Region key must look like R-01");
 
 // a reference to any item of the case
@@ -112,6 +115,7 @@ export const evidenceSchema = z.object({
   description: z.string().nullable(),              // includes transcriptions and log tables as text
   collected_at: isoDateTime.nullable(),
   collected_location: z.string().nullable(),
+  found_in: evidenceKey.nullable().default(null), // the container it is stored in (files of a laptop, pages of a diary)
   description_parts: z.array(z.object({ text: z.string(), source: z.string(), hidden: z.boolean() })),
   associated_person: personKey.nullable(),        // only a link stated in Parts A/B — never inferred, never from Part C
   expected_file: z.string().nullable(),           // name the admin should upload ("E-13.mp4"); NOT proof that it exists
@@ -188,6 +192,20 @@ export const groundTruthSchema = z.object({
   })),
 });
 
+// ----- containers: exhibits the player opens (a laptop, a diary, a CCTV system) -----
+// What is inside is read from evidence[].found_in only (one source of truth).
+export const containerSchema = z.object({
+  key: containerKey,                               // = its clue code, DEV-LAPTOP-01
+  evidence: evidenceKey,                           // the exhibit that IS the container
+  kind: z.enum(["device", "document", "book", "cctv"]),
+  subtype: z.string().regex(/^[A-Z]+$/),           // LAPTOP, USB, DIARY …
+  confidence,
+});
+const CONTENT_TYPES: Record<string, string[]> = {
+  device: ["image", "document", "video", "digital"], document: ["image", "document"], book: ["image", "document"], cctv: ["video"],
+};
+const PREFIX: Record<string, string> = { device: "DEV", document: "DOC", book: "BOOK", cctv: "CCTV" };
+
 // ----- clue candidates INFERRED from the ground truth -----
 export const clueCandidateSchema = z.object({
   key: clueKey,                                    // CL-E15, CL-E13-E21 for a pair, CL-POST-03 for a post
@@ -253,6 +271,7 @@ export const extractionSchema = z.object({
   observations: z.array(observationSchema),
   posts: z.array(postSchema),
   ground_truth: groundTruthSchema.nullable(),      // null is allowed HERE so the admin gets a full error report
+  containers: z.array(containerSchema).default([]),
   clue_candidates: z.array(clueCandidateSchema),
   suggestions: suggestionsSchema,
   issues: z.array(issueSchema),
@@ -312,6 +331,7 @@ function checkExtractionRefs(x: z.infer<typeof extractionSchema>, ctx: Ctx): Key
   });
   x.clue_candidates.forEach((c, i) => c.refs.forEach((r, j) => needRef(k, r, ["clue_candidates", i, "refs", j], ctx)));
   uniqueKeys(x.clue_candidates, ["clue_candidates"], ctx);
+  checkContainers(x, k, ctx);
 
   const g = x.ground_truth;
   if (g) {
@@ -334,6 +354,44 @@ function checkExtractionRefs(x: z.infer<typeof extractionSchema>, ctx: Ctx): Key
     if (new Set(seqs).size !== seqs.length) ctx.addIssue({ code: "custom", path: [...gp, "timeline"], message: "Duplicate timeline seq" });
   }
   return k;
+}
+
+// containers: every "Found In" points to a container of the right kind, one level only, no loops
+function checkContainers(x: z.infer<typeof extractionSchema>, k: Keys, ctx: Ctx) {
+  uniqueKeys(x.containers, ["containers"], ctx);
+  const box = new Map<string, z.infer<typeof containerSchema>>();
+  x.containers.forEach((c, i) => {
+    need(k.evidence, c.evidence, ["containers", i, "evidence"], ctx, "evidence");
+    if (box.has(c.evidence)) ctx.addIssue({ code: "custom", path: ["containers", i, "evidence"], message: `${c.evidence} is two containers` });
+    if (!c.key.startsWith(PREFIX[c.kind] + "-"))
+      ctx.addIssue({ code: "custom", path: ["containers", i, "key"], message: `${c.key} does not match its kind ${c.kind} (${PREFIX[c.kind]}-)` });
+    box.set(c.evidence, c);
+  });
+  const ev = new Map(x.evidence.map((e) => [e.key, e]));
+  x.evidence.forEach((e, i) => {
+    if (!e.found_in) return;
+    const p: Path = ["evidence", i, "found_in"];
+    if (e.found_in === e.key) return ctx.addIssue({ code: "custom", path: p, message: `${e.key} cannot be found in itself` });
+    if (!ev.has(e.found_in)) return ctx.addIssue({ code: "custom", path: p, message: `Unknown evidence key ${e.found_in}` });
+    const c = box.get(e.found_in);
+    if (!c) return ctx.addIssue({ code: "custom", path: p, message: `${e.found_in} holds ${e.key} but is not a container (choose its kind)` });
+    if (ev.get(e.found_in)!.found_in)
+      ctx.addIssue({ code: "custom", path: p, message: `${e.found_in} is itself inside another exhibit: only one level is allowed` });
+    if (!CONTENT_TYPES[c.kind].includes(e.media_type))
+      ctx.addIssue({ code: "custom", path: ["evidence", i, "media_type"],
+        message: `${e.key} is ${e.media_type}, but a ${c.kind} can only hold ${CONTENT_TYPES[c.kind].join(" / ")}` });
+  });
+  x.containers.forEach((c, i) => {
+    if (!x.evidence.some((e) => e.found_in === c.evidence))
+      ctx.addIssue({ code: "custom", path: ["containers", i], message: `${c.key} (${c.evidence}) is empty: nothing is found in it` });
+  });
+  // a clue with a container code must be about that container only
+  x.clue_candidates.forEach((cl, i) => {
+    if (cl.key.startsWith("CL-")) return;
+    const c = x.containers.find((b) => b.key === cl.key);
+    if (!c || cl.refs.length !== 1 || cl.refs[0].kind !== "evidence" || cl.refs[0].key !== c.evidence)
+      ctx.addIssue({ code: "custom", path: ["clue_candidates", i, "key"], message: `${cl.key} is a container code but is not that container's clue` });
+  });
 }
 
 /* ---------- import gate ----------

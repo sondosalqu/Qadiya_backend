@@ -3,6 +3,7 @@ import { splitDocument, type DocSection } from "./split.js";
 import { parseCover } from "./parse/cover.js";
 import { parsePersons, resolveVictim, docRef } from "./parse/persons.js";
 import { parseEvidence } from "./parse/evidence.js";
+import { buildContainers } from "./parse/containers.js";
 import { parseDocuments } from "./parse/documents.js";
 import { parseGroundTruth } from "./parse/ground-truth.js";
 import { suggest } from "./suggest.js";
@@ -14,7 +15,7 @@ import { extractionSchema, type Extraction } from "./schema.js";
 /* =====================================================================
    THE ALGORITHM — one call:   .docx  →  extraction (JSON, schema-valid)
 
-     read → split → cover → persons → evidence & scenes → documents
+     read → split → cover → persons → evidence & scenes → containers → documents
           → ground truth (+ inferred clues) → summaries → suggestions
    The result ALWAYS has the same shape. Whether it may be imported is
    decided by importReadyExtractionSchema (errors, unclassified, keys).
@@ -55,6 +56,7 @@ export async function extractCase(data: Buffer | Uint8Array, limits: Partial<Rea
   const year = cover.year;
   const base = { year: year ?? undefined, date: (cover.opened ?? cover.incident) ? dayOf((cover.opened ?? cover.incident)!.iso) : undefined };
   const ev = parseEvidence(split, year);
+  const box = buildContainers(ev.evidence);           // laptops, diaries, CCTV systems … (exhibits other exhibits are "Found In")
   const docs = parseDocuments(split, people.resolver, base);
   const gt = parseGroundTruth(split, {
     resolver: people.resolver,
@@ -84,6 +86,18 @@ export async function extractCase(data: Buffer | Uint8Array, limits: Partial<Rea
   const groundTruth = gt.ground_truth && gt.ground_truth.culprits.length && gt.ground_truth.timeline.length && gt.ground_truth.narrative
     ? gt.ground_truth : null;
 
+  // ONE clue per thing: a clue about a container alone takes the container's code (CL-E05 → DEV-LAPTOP-01),
+  // so opening the laptop in the game and the importance in the solution are the same clue
+  const renamed = new Map<string, string>();
+  const clues = (groundTruth ? gt.clue_candidates : []).map((c) => {
+    const only = c.refs.length === 1 && c.refs[0].kind === "evidence" ? box.containers.find((b) => b.evidence === c.refs[0].key) : undefined;
+    if (!only) return c;
+    renamed.set(c.key, only.key);
+    return { ...c, key: only.key };
+  });
+  const suggestions = suggest(docs.statements, groundTruth, gt.clue_candidates, people.resolver);
+  suggestions.lab_pairs = suggestions.lab_pairs.map((p) => ({ ...p, clue: p.clue ? renamed.get(p.clue) ?? p.clue : null }));
+
   const extraction: Extraction = {
     case: {
       case_number: cover.case_number ?? MISSING,
@@ -104,17 +118,18 @@ export async function extractCase(data: Buffer | Uint8Array, limits: Partial<Rea
     connections: people.connections,
     scenes: ev.scenes,
     evidence: ev.evidence,
+    containers: box.containers,
     statements: docs.statements,
     reports: docs.reports,
     observations: docs.observations,
     posts: docs.posts,
     ground_truth: groundTruth,
-    clue_candidates: groundTruth ? gt.clue_candidates : [],
-    suggestions: suggest(docs.statements, groundTruth, gt.clue_candidates, people.resolver),
+    clue_candidates: clues,
+    suggestions,
     issues: [
       ...placeholderIssues(blocks),
       ...warnings.map((w) => ({ level: "warning" as const, code: "READER_WARNING", message: w, location: null })),
-      ...split.issues, ...cover.issues, ...people.issues, ...ev.issues, ...docs.issues, ...gt.issues,
+      ...split.issues, ...cover.issues, ...people.issues, ...ev.issues, ...box.issues, ...docs.issues, ...gt.issues,
     ],
     unclassified: docs.unclassified,
   };

@@ -143,9 +143,12 @@ export async function commitCase(body: unknown, userId: bigint): Promise<CommitR
 
 type GroundTruth = NonNullable<Extraction["ground_truth"]>;
 
-// الـclue اللي هو هالعنصر لحاله (CL-E04 لـ E-04، CL-POST01 لـ POST-01). إذا مش موجود بنعمله
+// الـclue اللي هو هالعنصر لحاله (CL-E04 لـ E-04، CL-POST01 لـ POST-01). إذا مش موجود بنعمله.
+// الدليل اللي هو حاوية إله clue وحدة بس: كود الحاوية (DEV-LAPTOP-01)
 function clueFor(x: Extraction, extra: Map<string, { key: string; title: string; evidence: string | null }>,
                  kind: "evidence" | "post", key: string): string {
+  const box = kind === "evidence" ? x.containers.find((c) => c.evidence === key) : undefined;
+  if (box) return box.key;
   const own = x.clue_candidates.find((c) => c.refs.length === 1 && c.refs[0].kind === kind && c.refs[0].key === key);
   if (own) return own.key;
   const id = `${kind}:${key}`;
@@ -200,16 +203,16 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
     select: { case_id: true },
   });
 
-  // 2. الأشخاص (ترتيب الـarray = display_order)
+  // 2. الأشخاص (ترتيب الـarray = display_order، من 1). code = P-01 … (v4.7): الصورة P-02.jpg بتلحق الكود مش الترتيب
   const people = await tx.persons.createManyAndReturn({
     data: x.persons.map((p, i) => ({
-      case_id: caseId, full_name: p.name, person_role: p.role, status_label: p.status_label,
+      case_id: caseId, code: p.key, full_name: p.name, person_role: p.role, status_label: p.status_label,
       relation_to_victim: p.relation_to_victim, age: p.age, occupation: p.occupation, bio: p.bio,
-      stated_alibi: p.stated_alibi, is_hidden_initially: p.hidden, display_order: i,
+      stated_alibi: p.stated_alibi, is_hidden_initially: p.hidden, display_order: i + 1,
     })),
-    select: { person_id: true, display_order: true },
+    select: { person_id: true, code: true },
   });
-  const personId = new Map(people.map((r) => [x.persons[r.display_order].key, r.person_id]));
+  const personId = new Map(people.map((r) => [r.code!, r.person_id]));
   const pid = (key: string) => personId.get(key)!;
 
   if (x.case.victim)
@@ -223,14 +226,14 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
     })),
   });
 
-  // 4. الأدلة (description_parts ما بتنحفظ: للأدمن بس)
+  // 4. الأدلة (description_parts ما بتنحفظ: للأدمن بس). الحاوية تبع كل دليل بتنربط بعد ما تنعمل الـclues (9)
   const evidenceRows = await tx.evidence_items.createManyAndReturn({
     data: x.evidence.map((e, i) => ({
       case_id: caseId, origin_type: "police", code: e.key, media_type: e.media_type, title: e.title,
       description: e.description, source: e.source,
       associated_person_id: e.associated_person ? pid(e.associated_person) : null,
       collected_at: date(e.collected_at), collected_location: e.collected_location,
-      is_hidden_initially: e.hidden, display_order: i,
+      is_hidden_initially: e.hidden, display_order: i + 1,
     })),
     select: { evidence_id: true, code: true },
   });
@@ -240,7 +243,7 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
   const scenes = await tx.crime_scenes.createMany({
     data: x.scenes.map((s, i) => ({
       case_id: caseId, code: s.key, title: s.title, description: s.description, image_url: null,
-      display_order: i, is_hidden_initially: s.hidden,
+      display_order: i + 1, is_hidden_initially: s.hidden,
     })),
   });
 
@@ -249,24 +252,24 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
     data: x.statements.map((s, i) => ({
       case_id: caseId, person_id: pid(s.person), statement_type: s.type, title: s.title,
       statement_text: s.text, recorded_at: date(s.recorded_at), source: s.source,
-      display_order: i, is_hidden_initially: s.hidden,
+      display_order: i + 1, is_hidden_initially: s.hidden,
     })),
     select: { statement_id: true, display_order: true },
   });
-  const statementId = new Map(statementRows.map((r) => [x.statements[r.display_order].key, r.statement_id]));
+  const statementId = new Map(statementRows.map((r) => [x.statements[r.display_order - 1].key, r.statement_id]));
 
   // 7. التقارير والملاحظات
   const reports = await tx.police_reports.createMany({
     data: x.reports.map((r, i) => ({
       case_id: caseId, report_type: r.report_type, title: r.title, author: r.author, source: r.key,
-      report_date: date(r.report_date), content: r.content, display_order: i, is_hidden_initially: r.hidden,
+      report_date: date(r.report_date), content: r.content, display_order: i + 1, is_hidden_initially: r.hidden,
     })),
   });
   const observations = await tx.police_observations.createMany({
     data: x.observations.map((o, i) => ({
       case_id: caseId, location: o.location, description: o.description, source: o.source,
       logged_at: date(o.logged_at), related_evidence_id: o.related_evidence ? evidenceId.get(o.related_evidence)! : null,
-      display_order: i, is_hidden_initially: o.hidden,
+      display_order: i + 1, is_hidden_initially: o.hidden,
     })),
   });
 
@@ -292,9 +295,18 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
   const timelineClue = g.timeline.map((t) => (t.established_by.kind === "post" ? clueFor(x, extra, "post", t.established_by.key) : null));
   const relationClue = g.relationships.map((r) => (r.to.kind === "object" && r.evidence ? clueFor(x, extra, "evidence", r.evidence) : null));
 
+  // كل حاوية = clue وحدة: الكود كود الحاوية، والعنوان عنوان الدليل، و evidence_id الدليل نفسه.
+  // إذا في clue_candidate بنفس الكود فهي نفس الـclue (أهميتها بتروح لـ solution_clues تحت). باقي الأدلة بدون clue هلأ
+  const evidenceTitle = new Map(x.evidence.map((e) => [e.key, e.title]));
+  const containerKeys = new Set(x.containers.map((c) => c.key));
   const clueRows = await tx.clues.createManyAndReturn({
     data: [
-      ...x.clue_candidates.map((c) => {
+      ...x.containers.map((c) => ({
+        case_id: caseId, code: c.key, title: evidenceTitle.get(c.evidence)!.slice(0, 200),
+        description: x.clue_candidates.find((cl) => cl.key === c.key)?.reason ?? null,
+        evidence_id: evidenceId.get(c.evidence)!,
+      })),
+      ...x.clue_candidates.filter((c) => !containerKeys.has(c.key)).map((c) => {
         const ev = c.refs.filter((r) => r.kind === "evidence");          // evidence_id بس إذا في دليل واحد بالزبط
         return { case_id: caseId, code: c.key, title: c.title, description: c.reason,
                  evidence_id: ev.length === 1 ? evidenceId.get(ev[0].key)! : null };
@@ -307,6 +319,18 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
     select: { clue_id: true, code: true },
   });
   const clueId = new Map(clueRows.map((r) => [r.code, r.clue_id]));
+
+  // الأدلة اللي جوّا حاوية (Found In): container_clue_id = clue الحاوية. collected_location بيضل المكان
+  let inContainers = 0;
+  for (const box of x.containers) {
+    const inside = x.evidence.filter((e) => e.found_in === box.evidence).map((e) => e.key);
+    if (!inside.length) continue;
+    const linked = await tx.evidence_items.updateMany({
+      where: { case_id: caseId, code: { in: inside } },
+      data: { container_clue_id: clueId.get(box.key)! },
+    });
+    inContainers += linked.count;
+  }
 
   // 10. الحل (Part C) — اللاعب ما بيشوفه
   await tx.case_solutions.create({ data: { case_id: caseId, solution_narrative: g.narrative } });
@@ -350,6 +374,7 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
     caseId,
     counts: {
       persons: people.length, person_connections: connections.count, evidence_items: evidenceRows.length,
+      containers: x.containers.length, evidence_in_containers: inContainers,
       crime_scenes: scenes.count, statements: statementRows.length, police_reports: reports.count,
       police_observations: observations.count, social_posts: postId.size, social_post_tags: tags.count,
       clues: clueRows.length, case_solutions: 1, solution_culprits: culprits.count,
@@ -384,10 +409,69 @@ export async function publishCase(caseId: bigint) {
     if (!sol._count.solution_culprits) problems.push("the solution has no culprit");
     if (!sol._count.solution_timeline) problems.push("the solution timeline is empty");
   }
-  if (problems.length) throw new HttpError(422, "The case cannot be published yet", "NOT_PUBLISHABLE", { problems });
+
+  // كل نظام كاميرات (CCTV-) فيه فيديو واحد على الأقل، وإلا ما في إشي يشوفه اللاعب.
+  // (SQL مش _count: اسم العلاقة أطول من 63 حرف، و Postgres بيقص الـalias تبع Prisma)
+  const emptyCctv = await prisma.$queryRaw<{ code: string }[]>`
+    SELECT c.code FROM clues c
+     WHERE c.case_id = ${caseId} AND c.code LIKE 'CCTV-%'
+       AND NOT EXISTS (SELECT 1 FROM evidence_items e WHERE e.container_clue_id = c.clue_id AND e.media_type = 'video')
+     ORDER BY c.code`;
+  for (const c of emptyCctv) problems.push(`CCTV ${c.code} has no video in it`);
+
+  const warnings = await publishWarnings(caseId);
+  if (problems.length) throw new HttpError(422, "The case cannot be published yet", "NOT_PUBLISHABLE", { problems, warnings });
 
   await prisma.cases.update({ where: { case_id: caseId }, data: { publish_status: "published", updated_at: new Date() } });
-  return { caseId, publish_status: "published" };
+  return { caseId, publish_status: "published", warnings };
+}
+
+export interface PublishWarning { code: string; message: string }
+
+/* تحذيرات بس، مش أخطاء: خطوة المستطيلات وخطوة قواعد الـunlock لسا مش مبنيين، ولو كانوا
+   أخطاء ما كنا رح نقدر ننشر ولا قضية. بيصيروا أخطاء لما تنبني الخطوتين (docs/TODO.md) */
+async function publishWarnings(caseId: bigint): Promise<PublishWarning[]> {
+  // كل حاوية إلها منطقة على مشهد جريمة (المكان اللي اللاعب بيلاقيها فيه)
+  const noRegion = await prisma.$queryRaw<{ code: string; evidence: string | null }[]>`
+    SELECT c.code, e.code AS evidence
+      FROM clues c LEFT JOIN evidence_items e ON e.evidence_id = c.evidence_id
+     WHERE c.case_id = ${caseId} AND c.code ~ '^(DEV|DOC|BOOK|CCTV)-'
+       AND NOT EXISTS (SELECT 1 FROM image_regions r
+                        WHERE r.case_id = c.case_id AND r.scene_id IS NOT NULL
+                          AND (r.clue_id = c.clue_id OR (c.evidence_id IS NOT NULL AND r.linked_evidence_id = c.evidence_id)))
+     ORDER BY c.code`;
+
+  // كل إشي مخفي (Part B) إله قاعدة unlock بتكشفه، وإلا ما رح يبيّن للاعب أبداً
+  const hidden = await prisma.$queryRaw<{ kind: string; label: string }[]>`
+    SELECT 'person' AS kind, coalesce(p.code, p.full_name) AS label FROM persons p
+     WHERE p.case_id = ${caseId} AND p.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_person_id = p.person_id)
+    UNION ALL
+    SELECT 'evidence', e.code FROM evidence_items e
+     WHERE e.case_id = ${caseId} AND e.origin_type = 'police' AND e.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_evidence_id = e.evidence_id)
+    UNION ALL
+    SELECT 'statement', coalesce(s.title, 'statement #' || s.display_order) FROM statements s
+     WHERE s.case_id = ${caseId} AND s.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_statement_id = s.statement_id)
+    UNION ALL
+    SELECT 'report', coalesce(r.source, r.title) FROM police_reports r
+     WHERE r.case_id = ${caseId} AND r.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_report_id = r.report_id)
+    UNION ALL
+    SELECT 'observation', left(o.description, 60) FROM police_observations o
+     WHERE o.case_id = ${caseId} AND o.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_observation_id = o.observation_id)
+    UNION ALL
+    SELECT 'post', coalesce(sp.code, 'post #' || sp.post_id) FROM social_posts sp
+     WHERE sp.case_id = ${caseId} AND sp.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_post_id = sp.post_id)
+    UNION ALL
+    SELECT 'scene', coalesce(cs.code, cs.title) FROM crime_scenes cs
+     WHERE cs.case_id = ${caseId} AND cs.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_scene_id = cs.scene_id)
+    UNION ALL
+    SELECT 'connection', pc.relation_label FROM person_connections pc
+     WHERE pc.case_id = ${caseId} AND pc.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_connection_id = pc.connection_id)`;
+
+  return [
+    ...noRegion.map((r) => ({ code: "CONTAINER_WITHOUT_REGION",
+      message: `container ${r.code}${r.evidence ? ` (${r.evidence})` : ""} has no region on a crime scene` })),
+    ...hidden.map((h) => ({ code: "HIDDEN_WITHOUT_UNLOCK_RULE", message: `hidden ${h.kind} ${h.label} has no unlock rule that reveals it` })),
+  ];
 }
 
 // ---------- delete (draft بس) ----------

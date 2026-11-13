@@ -177,6 +177,7 @@ model clues {
   cases                                                             cases                    @relation(fields: [case_id], references: [case_id], onDelete: Cascade, onUpdate: NoAction)
   evidence_items                                                    evidence_items?          @relation(fields: [evidence_id], references: [evidence_id], onUpdate: NoAction)
   comparison_rules                                                  comparison_rules[]
+  evidence_items_evidence_items_container_clue_idToclues            evidence_items[]         @relation("evidence_items_container_clue_idToclues")
   findings                                                          findings[]
   image_regions                                                     image_regions[]
   solution_clues                                                    solution_clues[]
@@ -273,10 +274,12 @@ model evidence_items {
   display_order                                                  Int                   @default(0)
   created_at                                                     DateTime              @default(now()) @db.Timestamptz(6)
   code                                                           String?               @db.VarChar(20)
+  container_clue_id                                              BigInt?
   board_nodes                                                    board_nodes[]
   clues                                                          clues[]
   persons                                                        persons?              @relation(fields: [associated_person_id], references: [person_id], onUpdate: NoAction)
   cases                                                          cases                 @relation(fields: [case_id], references: [case_id], onDelete: Cascade, onUpdate: NoAction)
+  clues_evidence_items_container_clue_idToclues                  clues?                @relation("evidence_items_container_clue_idToclues", fields: [container_clue_id], references: [clue_id], onUpdate: NoAction)
   case_progress                                                  case_progress?        @relation(fields: [progress_id, case_id], references: [progress_id, case_id], onDelete: Cascade, onUpdate: NoAction)
   findings_findings_evidence_id_progress_idToevidence_items      findings?             @relation("findings_evidence_id_progress_idToevidence_items")
   findings_findings_src_evidence_idToevidence_items              findings[]            @relation("findings_src_evidence_idToevidence_items")
@@ -295,6 +298,7 @@ model evidence_items {
   @@unique([case_id, code], map: "uq_evidence_code")
   @@index([case_id, origin_type], map: "ix_evidence_case")
   @@index([progress_id], map: "ix_evidence_progress", where: raw("(progress_id IS NOT NULL)"))
+  @@index([container_clue_id], map: "ix_evidence_container", where: raw("(container_clue_id IS NOT NULL)"))
 }
 
 model final_conclusions {
@@ -520,6 +524,7 @@ model persons {
   is_interrogable                                                       Boolean                  @default(true)
   is_hidden_initially                                                   Boolean                  @default(false)
   display_order                                                         Int                      @default(0)
+  code                                                                  String?                  @db.VarChar(20)
   board_nodes                                                           board_nodes[]
   cases_cases_victim_person_idTopersons                                 cases[]                  @relation("cases_victim_person_idTopersons")
   character_knowledge                                                   character_knowledge[]
@@ -541,6 +546,7 @@ model persons {
   unlock_rules_unlock_rules_unlock_person_idTopersons                   unlock_rules[]           @relation("unlock_rules_unlock_person_idTopersons")
 
   @@unique([person_id, case_id])
+  @@unique([case_id, code], map: "uq_person_code")
   @@index([case_id], map: "ix_persons_case")
 }
 

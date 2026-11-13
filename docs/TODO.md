@@ -15,10 +15,21 @@ Things that must be done before they become a problem. Each item says why and wh
 
 ## Before admins can reorder people
 
-- [ ] **`persons.code` column (migration v4.6).**
-  Persons have no code yet: in the media step `P-02.jpg` means "the 2nd person by `display_order`".
-  If the order changes, the names point to other people. Add `persons.code` (like `evidence_items.code`
-  in v4.2 and `social_posts.code` in v4.5), fill it at import (`P-01` …), and match media by it.
+- [x] **`persons.code` column (migration v4.7).** Added, filled at import (`P-01` …), and the media step
+  matches `P-02.jpg` by it. Reordering people is now safe for their photos.
+
+## Containers (laptop, USB, diary, letter, CCTV)
+
+- [ ] **Empty `collected_location` where it holds a container code — after Maiar's game reads the container
+  from `container_clue_id` and her work is merged.** Until migration v4.7, the container of an exhibit was
+  written in `collected_location` (e.g. `DEV-USB-01`), and her code still reads it from there. v4.7 filled
+  `container_clue_id` for the 14 exhibits of TEST-USB-01 but kept `collected_location` as it was.
+  Then: `UPDATE evidence_items e SET collected_location = NULL FROM clues c WHERE c.clue_id = e.container_clue_id
+  AND e.collected_location = c.code;` — so `collected_location` only means the place.
+- [ ] **Make two publish warnings errors, once their admin steps exist.** "Every container has a region on a scene"
+  (`CONTAINER_WITHOUT_REGION`) waits for the rectangles step, and "every hidden item has an unlock rule that
+  reveals it" (`HIDDEN_WITHOUT_UNLOCK_RULE`) waits for the rules step. They are warnings now, because as errors
+  no case could be published before those steps are built.
 
 ## Admin case lifecycle
 
