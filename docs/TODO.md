@@ -29,6 +29,16 @@ Things that must be done before they become a problem. Each item says why and wh
   `POST /api/admin/cases/:caseId/archive` (→ `archived`, already allowed by the `publish_status` CHECK),
   admin only, and decide what happens to players who already started the case (`case_progress`).
 
+## Accounts
+
+- [ ] **Old sessions after a password change.** Changing the password does not end sessions already
+  signed in, because the token is checked by its signature only (a Remember Me token lasts 30 days).
+  Add `users.password_changed_at` and refuse tokens issued before it.
+- [ ] **Registering again over an unconfirmed account.** An unconfirmed account does not hold its email:
+  registering again replaces its name, username and password. Someone who registers another person's
+  email in the same few minutes could keep a password on that account if the owner then enters the code.
+  To close it, keep the registration details aside until the code is confirmed.
+
 ## Before the deploy
 
 - [ ] **Move file storage to a cloud service (Cloudinary or Cloudflare R2).**

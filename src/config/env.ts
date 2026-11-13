@@ -10,6 +10,11 @@ const EnvSchema = z.object({
   CORS_ORIGINS: z.string().default("http://localhost:5173"),
   // وين بتنحفظ صور وفيديوهات القضايا على الديسك (بتنعرض تحت /media)
   UPLOAD_DIR: z.string().default("uploads"),
+  // إرسال الإيميلات (أكواد التأكيد ونسيت كلمة السر). Gmail: الإيميل + App Password
+  SMTP_HOST: z.string().default("smtp.gmail.com"),
+  SMTP_PORT: z.coerce.number().int().positive().default(465),
+  SMTP_USER: z.string().optional(),
+  SMTP_PASS: z.string().optional(),
 });
 
 const parsed = EnvSchema.safeParse(process.env);
