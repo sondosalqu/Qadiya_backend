@@ -11,6 +11,8 @@ import {
 } from "./scene.service.js";
 import { cropImage, ocrImage, padBox, type Box } from "./ai.service.js";
 import { getCachedOcr } from "./ocr.service.js";
+import { isLockedFor } from "./lock.service.js";
+import { formatTime, getFrame, loadVideoForPlayer } from "./frame.service.js";
 import { readStoredFile, saveFile, toPublicUrl } from "./storage.service.js";
 import type { SaveFindingInput } from "../validators/finding.validator.js";
 
@@ -95,7 +97,14 @@ export async function createFinding(f: NewFinding) {
 // ملف من جهاز (DEV-) أو صفحة من ورقة/كتاب (DOC- / BOOK-)، بشرط اللاعب يقدر يشوفه
 export async function loadDeviceFileForPlayer(userId: bigint, evidenceId: bigint) {
   const file = await prisma.evidence_items.findUnique({ where: { evidence_id: evidenceId } });
-  if (!file || file.origin_type !== "police" || !containerKind(file.collected_location)) {
+  // الحاوية (جهاز/ورقة/كتاب/كاميرا) من container_clue_id
+  const container = file?.container_clue_id
+    ? await prisma.clues.findUnique({
+        where: { clue_id: file.container_clue_id },
+        select: { clue_id: true, code: true },
+      })
+    : null;
+  if (!file || file.origin_type !== "police" || !container || !containerKind(container.code)) {
     throw new HttpError(404, "File not found", "FILE_NOT_FOUND");
   }
 
@@ -109,6 +118,11 @@ export async function loadDeviceFileForPlayer(userId: bigint, evidenceId: bigint
       },
     });
     if (!unlocked) throw new HttpError(404, "File not found", "FILE_NOT_FOUND");
+  }
+
+  // ملف جوا جهاز مقفول: ما بينفتح لحد ما اللاعب يدخل كلمة السر
+  if (await isLockedFor(progress.progress_id, container.clue_id)) {
+    throw new HttpError(404, "File not found", "FILE_NOT_FOUND");
   }
 
   return { file, progress };
@@ -433,6 +447,146 @@ async function saveTextSelection(userId: bigint, input: { evidence_id: bigint } 
   };
 }
 
+// ─────────────────────────────────────────────
+// CCTV: لقطة من فيديو، أو منطقة منها، أو نص منها
+// مناطق الأدمن على الفيديو = image_regions الـevidence_id تبعها = الفيديو
+// (نفس المكان بكل اللقطات، فبتناسب كاميرا ثابتة وإشي ثابت زي لوحة سيارة واقفة)
+// ─────────────────────────────────────────────
+async function saveVideoFrame(userId: bigint, input: { evidence_id: bigint; time: number; box?: Box }) {
+  const { file, progress, videoKey } = await loadVideoForPlayer(userId, input.evidence_id);
+  const frame = await getFrame(videoKey, input.time);
+  const at = formatTime(frame.time);
+  const description = `Captured from "${file.title}" at ${at}`;
+
+  // اللقطة كلها
+  if (!input.box) {
+    const existing = await prisma.findings.findFirst({
+      where: { progress_id: progress.progress_id, src_evidence_id: file.evidence_id, crop_url: frame.key, sel_x: null },
+      select: { evidence_id: true, display_code: true },
+    });
+    const title = `Frame ${at} · ${file.title}`;
+    if (existing) {
+      return {
+        finding_id: existing.evidence_id.toString(),
+        display_code: existing.display_code,
+        title,
+        image_url: toPublicUrl(frame.key),
+        already_saved: true,
+        notifications: [] as string[],
+      };
+    }
+    const created = await createFinding({
+      progressId: progress.progress_id,
+      caseId: file.case_id,
+      title,
+      description,
+      mediaType: "image",
+      fileUrl: frame.key,
+      thumbnailUrl: frame.key,
+      createdVia: "manual",
+      srcEvidenceId: file.evidence_id,
+      cropKey: frame.key,
+    });
+    return {
+      finding_id: created.evidenceId.toString(),
+      display_code: created.displayCode,
+      title,
+      image_url: toPublicUrl(frame.key),
+      already_saved: false,
+      notifications: [] as string[],
+    };
+  }
+
+  // منطقة من اللقطة
+  const sel = cleanSelection(input.box);
+  const match = await matchRegion({ evidence_id: file.evidence_id }, sel);
+  const cropKey = await cropAndStore(frame.key, sel);
+  const title = `Selection · frame ${at}`;
+
+  const created = await createFinding({
+    progressId: progress.progress_id,
+    caseId: file.case_id,
+    title,
+    description,
+    mediaType: "image",
+    fileUrl: cropKey,
+    thumbnailUrl: cropKey,
+    createdVia: "manual",
+    srcEvidenceId: file.evidence_id,
+    sel,
+    cropKey,
+    matchedRegionId: match?.region_id,
+    clueId: match?.clue_id ?? undefined,
+  });
+
+  const notifications = match?.clue_id
+    ? await unlockByClue(progress.progress_id, file.case_id, match.clue_id)
+    : [];
+
+  return {
+    finding_id: created.evidenceId.toString(),
+    display_code: created.displayCode,
+    title,
+    image_url: toPublicUrl(cropKey),
+    already_saved: false,
+    notifications,
+  };
+}
+
+async function saveFrameText(userId: bigint, input: { evidence_id: bigint; time: number } & Box) {
+  const sel = cleanSelection(input);
+  const { file, progress, videoKey } = await loadVideoForPlayer(userId, input.evidence_id);
+  const frame = await getFrame(videoKey, input.time);
+  const at = formatTime(frame.time);
+
+  // نقرأ المربع نفسه من اللقطة
+  const read = await ocrImage(await readStoredFile(frame.key), { box: sel });
+  let lines = read.lines.map((l) => l.text);
+
+  // المربع على منطقة نص جهزها الأدمن؟ النص الصح هو revealed_text
+  const match = await matchTextRegion(file.evidence_id, sel);
+  if (match?.revealed_text) lines = [match.revealed_text];
+
+  if (lines.length === 0) {
+    throw new HttpError(422, "No readable text in this selection", "NO_TEXT_FOUND");
+  }
+
+  const text = lines.join("\n");
+  const cropKey = await cropAndStore(frame.key, sel);
+  const title = `Text · frame ${at}`;
+
+  const created = await createFinding({
+    progressId: progress.progress_id,
+    caseId: file.case_id,
+    title,
+    description: text,
+    mediaType: "document",
+    fileUrl: cropKey,
+    thumbnailUrl: cropKey,
+    createdVia: "ocr",
+    srcEvidenceId: file.evidence_id,
+    sel,
+    cropKey,
+    matchedRegionId: match?.region_id,
+    clueId: match?.clue_id ?? undefined,
+    ocrText: text,
+  });
+
+  const notifications = match?.clue_id
+    ? await unlockByClue(progress.progress_id, file.case_id, match.clue_id)
+    : [];
+
+  return {
+    finding_id: created.evidenceId.toString(),
+    display_code: created.displayCode,
+    title,
+    image_url: toPublicUrl(cropKey),
+    already_saved: false,
+    notifications,
+    text,
+  };
+}
+
 export async function saveFinding(userId: bigint, input: SaveFindingInput) {
   switch (input.kind) {
     case "device_file":
@@ -445,5 +599,9 @@ export async function saveFinding(userId: bigint, input: SaveFindingInput) {
       return saveFileArea(userId, input);
     case "text_selection":
       return saveTextSelection(userId, input);
+    case "video_frame":
+      return saveVideoFrame(userId, input);
+    case "frame_text":
+      return saveFrameText(userId, input);
   }
 }

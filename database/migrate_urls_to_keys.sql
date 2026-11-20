@@ -1,12 +1,4 @@
--- ─────────────────────────────────────────────────────────────
--- تحويل الروابط القديمة لمفاتيح:
---   http://localhost:4000/uploads/findings/x.png  →  findings/x.png
--- بيلمس بس الروابط المحلية (localhost / 127.0.0.1 / IP محلي).
--- الروابط الخارجية (https://...) ما بتتغير.
--- ملاحظة: الباك الجديد بيفهم الروابط القديمة كمان، فهاد تنظيف مش ضروري فوراً.
--- ─────────────────────────────────────────────────────────────
 
--- 1) شوفي قديش سطر رح يتغير (قبل ما تعدلي إشي)
 WITH p AS (SELECT '^https?://(localhost|127\.0\.0\.1|[0-9]{1,3}(\.[0-9]{1,3}){3})(:[0-9]+)?/uploads/' AS re)
 SELECT 'cases.cover_image_url' AS col, count(*) FROM cases, p WHERE cover_image_url ~* p.re
 UNION ALL SELECT 'persons.photo_url',               count(*) FROM persons, p        WHERE photo_url ~* p.re
@@ -20,7 +12,6 @@ UNION ALL SELECT 'lab_comparisons.b_crop_url',      count(*) FROM lab_comparison
 UNION ALL SELECT 'findings.crop_url',               count(*) FROM findings, p       WHERE crop_url ~* p.re;
 
 
--- 2) التحويل نفسه (كله مع بعض أو ولا إشي)
 BEGIN;
 
 CREATE TEMP TABLE _re AS
@@ -40,8 +31,6 @@ UPDATE findings        SET crop_url           = regexp_replace(crop_url,        
 DROP TABLE _re;
 COMMIT;
 
-
--- 3) تأكيد: لازم يطلع مفاتيح زي test-usb/scene.png و findings/....png
 SELECT 'scene' AS kind, image_url AS stored FROM crime_scenes
 UNION ALL SELECT 'evidence', file_url FROM evidence_items WHERE file_url IS NOT NULL
 ORDER BY 1 LIMIT 20;

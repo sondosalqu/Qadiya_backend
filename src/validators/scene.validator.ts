@@ -14,3 +14,13 @@ export const inspectBodySchema = z.object({
 });
 
 export type InspectInput = z.infer<typeof inspectBodySchema>;
+
+// فتح جهاز مقفول
+export const deviceParamsSchema = z.object({
+  sceneId: z.string().regex(/^\d+$/, "Scene id must be a number").transform((v) => BigInt(v)),
+  deviceId: z.string().regex(/^\d+$/, "Device id must be a number").transform((v) => BigInt(v)),
+});
+
+export const unlockBodySchema = z.object({
+  password: z.string().trim().min(1, "Enter the password").max(100),
+});

@@ -57,6 +57,14 @@ export async function readStoredFile(stored: string): Promise<Buffer> {
   }
 }
 
+// حفظ ملف باسم ثابت (مثلاً لقطات الفيديو: نفس اللقطة = نفس الملف). بيرجع المفتاح.
+export async function saveNamedFile(data: Buffer, folder: string, name: string): Promise<string> {
+  const dir = path.join(UPLOADS_DIR, folder);
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, path.basename(name)), data);
+  return `${folder}/${path.basename(name)}`;
+}
+
 // حفظ ملف جديد: بيرجع المفتاح (هاد اللي بينحفظ بالداتا بيس)
 export async function saveFile(data: Buffer, folder: string, ext: string): Promise<string> {
   const dir = path.join(UPLOADS_DIR, folder);

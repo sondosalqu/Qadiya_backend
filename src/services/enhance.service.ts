@@ -5,6 +5,7 @@ import { loadSceneForPlayer, matchRegion, unlockByClue } from "./scene.service.j
 import { cleanSelection, createFinding, loadDeviceFileForPlayer } from "./finding.service.js";
 import { cropImage, enhanceImage, type Box, type EnhanceOps } from "./ai.service.js";
 import { readStoredFile, saveFile, toPublicUrl } from "./storage.service.js";
+import { formatTime, getFrame, loadVideoForPlayer } from "./frame.service.js";
 import type { EnhanceInput } from "../validators/enhance.validator.js";
 
 const DEFAULT_OPS: EnhanceOps = {
@@ -39,8 +40,23 @@ function describeOps(ops: EnhanceOps) {
   return `Enhanced: ${parts.join(" · ")}`;
 }
 
-// الصورة الأصلية: يا صورة المشهد، يا ملف من جهاز (صورة أو مستند بس)
+// الصورة الأصلية: يا صورة المشهد، يا ملف من جهاز (صورة أو مستند بس)، يا لقطة من فيديو
 async function loadSource(userId: bigint, input: EnhanceInput) {
+  if (input.source === "frame") {
+    const { file, progress, videoKey } = await loadVideoForPlayer(userId, input.id);
+    const frame = await getFrame(videoKey, input.time ?? 0);
+    return {
+      progress,
+      caseId: file.case_id,
+      imageKey: frame.key,
+      regionsWhere: { evidence_id: file.evidence_id } as const,
+      title: `frame ${formatTime(frame.time)}`,
+      srcSceneId: undefined,
+      srcEvidenceId: file.evidence_id,
+      frameKey: frame.key as string | undefined,
+    };
+  }
+
   if (input.source === "scene") {
     const { scene, progress } = await loadSceneForPlayer(userId, input.id);
     return {
@@ -51,6 +67,7 @@ async function loadSource(userId: bigint, input: EnhanceInput) {
       title: "scene",
       srcSceneId: scene.scene_id,
       srcEvidenceId: undefined,
+      frameKey: undefined,
     };
   }
 
@@ -66,13 +83,17 @@ async function loadSource(userId: bigint, input: EnhanceInput) {
     title: file.title,
     srcSceneId: undefined,
     srcEvidenceId: file.evidence_id,
+    frameKey: undefined,
   };
 }
 
 // مفتاح الدفع = بصمة الطلب نفسه (المصدر + المربع + الإعدادات).
 // نفس التحسين بالضبط بيندفع مرة وحدة: الـPreview والـSave ودبل كليك كلهم بنفس السعر.
-function paymentKey(input: EnhanceInput, box: Box | null) {
-  const fingerprint = JSON.stringify([input.source, input.id.toString(), box, input.ops]);
+// للقطة: بنزيد مفتاحها (رقم الفريم)، فـ7.40 و7.41 ثانية (نفس الفريم) نفس السعر
+function paymentKey(input: EnhanceInput, box: Box | null, frameKey?: string) {
+  const parts: unknown[] = [input.source, input.id.toString(), box, input.ops];
+  if (frameKey) parts.push(frameKey);
+  const fingerprint = JSON.stringify(parts);
   return `enh:${createHash("sha256").update(fingerprint).digest("hex")}`;
 }
 
@@ -123,7 +144,7 @@ async function render(userId: bigint, input: EnhanceInput) {
   let pointsRemaining = src.progress.points_remaining;
   let charged = false;
   if (advanced) {
-    const after = await spendAdvancedEnhance(src.progress.progress_id, paymentKey(input, box));
+    const after = await spendAdvancedEnhance(src.progress.progress_id, paymentKey(input, box, src.frameKey));
     charged = after < pointsRemaining;
     pointsRemaining = after;
   }

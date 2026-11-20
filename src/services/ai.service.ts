@@ -25,9 +25,16 @@ export function padBox(b: Box, ratio = 0.25): Box {
 }
 
 // كل طلبات خدمة الـPython بتمرق من هون: بتبعت الصورة + الحقول، وبترجع الرد (بعد فحص الأخطاء)
-async function postToAiService(path: string, image: Buffer, fields: Record<string, string>, timeoutMs: number) {
+// fileField: اسم خانة الملف بالـPython ("image" للصور، "video" للفيديو)
+async function postToAiService(
+  path: string,
+  file: Buffer,
+  fields: Record<string, string>,
+  timeoutMs: number,
+  fileField = "image",
+) {
   const form = new FormData();
-  form.append("image", new Blob([new Uint8Array(image)]), "image");
+  form.append(fileField, new Blob([new Uint8Array(file)]), fileField);
   for (const [key, value] of Object.entries(fields)) form.append(key, value);
 
   let res: Response;
@@ -102,6 +109,32 @@ export async function ocrImage(image: Buffer, options: { lang?: OcrLang; box?: B
   // 60 ثانية: أول مرة بعد تشغيل الخدمة ممكن النماذج لسا عم تتحمّل
   const res = await postToAiService("/api/image/ocr", image, fields, 60000);
   return (await res.json()) as OcrResult;
+}
+
+// ── CCTV: لقطة (فريم) من فيديو ──
+export type VideoFrame = {
+  png: Buffer;
+  width: number;
+  height: number;
+  index: number; // رقم الفريم بالفيديو
+  time: number; // الوقت الحقيقي للفريم بالثواني (بعد التقريب لأقرب فريم)
+  fps: number;
+  frames: number; // عدد فريمات الفيديو كله
+};
+
+export async function extractFrame(video: Buffer, time: number): Promise<VideoFrame> {
+  // 60 ثانية: فك فيديو طويل بياخد وقت
+  const res = await postToAiService("/api/video/frame", video, { time: String(time) }, 60000, "video");
+  const h = res.headers;
+  return {
+    png: Buffer.from(await res.arrayBuffer()),
+    width: Number(h.get("X-Frame-Width")),
+    height: Number(h.get("X-Frame-Height")),
+    index: Number(h.get("X-Frame-Index")),
+    time: Number(h.get("X-Frame-Time")),
+    fps: Number(h.get("X-Video-Fps")),
+    frames: Number(h.get("X-Video-Frames")),
+  };
 }
 
 export async function enhanceImage(image: Buffer, ops: EnhanceOps) {
