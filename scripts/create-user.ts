@@ -11,7 +11,8 @@ if (!full_name || !username || !email || !password) {
 const password_hash = await bcrypt.hash(password, 10);
 
 const user = await prisma.users.create({
-  data: { full_name, username, email: email.toLowerCase(), password_hash, role },
+  // حساب بيعمله المسؤول من السكربت: ما بيستنى كود تأكيد
+  data: { full_name, username, email: email.toLowerCase(), password_hash, role, email_verified_at: new Date() },
 });
 
 console.log(`✅ Created ${user.role}: ${user.username} (id ${user.user_id})`);

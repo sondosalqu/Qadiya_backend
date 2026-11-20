@@ -841,12 +841,6 @@ model users {
   email_codes                                    email_codes[]
 }
 
-model playing_with_neon {
-  id    Int    @id @default(autoincrement())
-  name  String
-  value Float? @db.Real
-}
-
 /// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
 model email_codes {
   code_id    BigInt    @id @default(autoincrement())
@@ -861,3 +855,5 @@ model email_codes {
 
   @@index([user_id, purpose], map: "ix_email_codes_user")
 }
+
+

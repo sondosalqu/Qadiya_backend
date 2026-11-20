@@ -7,12 +7,6 @@ import type { InspectInput } from "../validators/scene.validator.js";
 
 const MAX_TOLERANCE = 0.03;
 
-// أشياء بالمسرح بتفتح نافذة، حسب أول الكود تبع الـclue:
-//   DEV-  جهاز (فلاشة، لابتوب...)  ← ملفات
-//   DOC-  ورقة                     ← صفحات
-//   BOOK- كتاب                     ← صفحات (صفحتين جنب بعض)
-//   CCTV- كاميرا مراقبة            ← تسجيلات فيديو
-// المحتوى = evidence_items الـcontainer_clue_id تبعها = رقم هالـclue
 export type ContainerKind = "device" | "document" | "book" | "cctv";
 
 export function containerKind(code: string | null | undefined): ContainerKind | null {
@@ -55,9 +49,9 @@ export async function loadSceneForPlayer(userId: bigint, sceneId: bigint) {
     if (!unlocked) throw new HttpError(404, "Scene not found", "SCENE_NOT_FOUND");
   }
 
-  // image_url صار يقبل NULL (مسرح لسا ما انرفعتله صورة)
-  const image_url = scene.image_url;
-  if (!image_url) throw new HttpError(409, "This scene has no image yet", "SCENE_NO_IMAGE");
+
+  const { image_url } = scene;
+  if (!image_url) throw new HttpError(409, "This scene has no image yet", "SCENE_WITHOUT_IMAGE");
 
   return { scene: { ...scene, image_url }, progress };
 }
@@ -200,11 +194,10 @@ export async function inspectPoint(userId: bigint, sceneId: bigint, input: Inspe
     };
   }
 
-  // فتحه = لقاه: بيكشف أي إشي مربوط فيه
   const notifications = await unlockByClue(progress.progress_id, scene.case_id, clue.clue_id);
   const files = await getContainerFiles(progress.progress_id, scene.case_id, clue.clue_id);
 
-  // كاميرا مراقبة: شاشة فيها التسجيلات (فيديوهات بس)
+
   if (kind === "cctv") {
     return {
       type: "cctv" as const,
@@ -251,7 +244,6 @@ export async function inspectPoint(userId: bigint, sceneId: bigint, input: Inspe
   };
 }
 
-// فتح جهاز مقفول بكلمة السر. الجهاز لازم يكون على هالمسرح.
 export async function unlockDevice(userId: bigint, sceneId: bigint, clueId: bigint, password: string) {
   const { scene, progress } = await loadSceneForPlayer(userId, sceneId);
 
@@ -266,7 +258,6 @@ export async function unlockDevice(userId: bigint, sceneId: bigint, clueId: bigi
 
   await tryUnlock(progress.progress_id, clue.clue_id, clue.title, password);
 
-  // انفتح: هلأ بيصير زي ما يكون لقاه (بيكشف المربوط فيه) وبنرجع الملفات
   const notifications = await unlockByClue(progress.progress_id, scene.case_id, clue.clue_id);
   const files = await getContainerFiles(progress.progress_id, scene.case_id, clue.clue_id);
   return {
@@ -282,7 +273,6 @@ export async function unlockDevice(userId: bigint, sceneId: bigint, clueId: bigi
 }
 
 
-// ملفات جهاز أو صفحات ورقة/كتاب: الظاهرة من الأول + اللي انكشفت لهاللاعب
 async function getContainerFiles(progressId: bigint, caseId: bigint, containerClueId: bigint) {
   const files = await prisma.evidence_items.findMany({
     where: {
@@ -309,4 +299,4 @@ async function getContainerFiles(progressId: bigint, caseId: bigint, containerCl
     thumbnail_url: toPublicUrl(f.thumbnail_url),
     modified_at: f.collected_at?.toISOString() ?? null,
   }));
-}
+}
