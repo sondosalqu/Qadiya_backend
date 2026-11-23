@@ -13,7 +13,7 @@ import { cropImage, ocrImage, padBox, type Box } from "./ai.service.js";
 import { getCachedOcr } from "./ocr.service.js";
 import { isLockedFor } from "./lock.service.js";
 import { formatTime, getFrame, loadVideoForPlayer } from "./frame.service.js";
-import { readStoredFile, saveFile, toPublicUrl } from "./storage.service.js";
+import { copyStoredFile, readStoredFile, saveFile, toPublicUrl } from "./storage.service.js";
 import type { SaveFindingInput } from "../validators/finding.validator.js";
 
 
@@ -162,18 +162,27 @@ async function saveDeviceFile(userId: bigint, evidenceId: bigint) {
       created_via: "manual",
       sel_x: null,
     },
-    select: { evidence_id: true, display_code: true },
+    select: { evidence_id: true, display_code: true, file_url: true },
   });
   if (existing) {
     return {
       finding_id: existing.evidence_id.toString(),
       display_code: existing.display_code,
       title: file.title,
-      image_url: toPublicUrl(file.file_url),
+      image_url: toPublicUrl(existing.file_url),
       already_saved: true,
       notifications: [] as string[],
     };
   }
+
+  // نسخة خاصة بالـfinding: ملفات الأجهزة نفسها محمية ومش مفتوحة على /uploads
+  const fileUrl = file.file_url ? await copyStoredFile(file.file_url, "findings") : null;
+  const thumbnailUrl =
+    file.thumbnail_url && file.thumbnail_url !== file.file_url
+      ? await copyStoredFile(file.thumbnail_url, "findings")
+      : file.thumbnail_url
+        ? fileUrl
+        : null;
 
   const created = await createFinding({
     progressId: progress.progress_id,
@@ -181,8 +190,8 @@ async function saveDeviceFile(userId: bigint, evidenceId: bigint) {
     title: file.title,
     description: file.description,
     mediaType: file.media_type,
-    fileUrl: file.file_url,
-    thumbnailUrl: file.thumbnail_url,
+    fileUrl,
+    thumbnailUrl,
     createdVia: "manual",
     srcEvidenceId: file.evidence_id,
   });
@@ -191,7 +200,7 @@ async function saveDeviceFile(userId: bigint, evidenceId: bigint) {
     finding_id: created.evidenceId.toString(),
     display_code: created.displayCode,
     title: file.title,
-    image_url: toPublicUrl(file.file_url),
+    image_url: toPublicUrl(fileUrl),
     already_saved: false,
     notifications: [] as string[],
   };

@@ -1,6 +1,7 @@
 import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
 import { toPublicUrl } from "./storage.service.js";
+import { signedFileUrl } from "./file-access.service.js";
 import { isLockedFor, tryUnlock } from "./lock.service.js";
 import type { InspectInput } from "../validators/scene.validator.js";
 
@@ -195,7 +196,7 @@ export async function inspectPoint(userId: bigint, sceneId: bigint, input: Inspe
   }
 
   const notifications = await unlockByClue(progress.progress_id, scene.case_id, clue.clue_id);
-  const files = await getContainerFiles(progress.progress_id, scene.case_id, clue.clue_id);
+  const files = await getContainerFiles(userId, progress.progress_id, scene.case_id, clue.clue_id);
 
 
   if (kind === "cctv") {
@@ -259,7 +260,7 @@ export async function unlockDevice(userId: bigint, sceneId: bigint, clueId: bigi
   await tryUnlock(progress.progress_id, clue.clue_id, clue.title, password);
 
   const notifications = await unlockByClue(progress.progress_id, scene.case_id, clue.clue_id);
-  const files = await getContainerFiles(progress.progress_id, scene.case_id, clue.clue_id);
+  const files = await getContainerFiles(userId, progress.progress_id, scene.case_id, clue.clue_id);
   return {
     device: {
       device_id: clue.clue_id.toString(),
@@ -273,7 +274,8 @@ export async function unlockDevice(userId: bigint, sceneId: bigint, clueId: bigi
 }
 
 
-async function getContainerFiles(progressId: bigint, caseId: bigint, containerClueId: bigint) {
+// الروابط موقّعة (/api/files/...): بتفتح بس لهاللاعب، ولمدة محدودة
+async function getContainerFiles(userId: bigint, progressId: bigint, caseId: bigint, containerClueId: bigint) {
   const files = await prisma.evidence_items.findMany({
     where: {
       case_id: caseId,
@@ -295,8 +297,8 @@ async function getContainerFiles(progressId: bigint, caseId: bigint, containerCl
     evidence_id: f.evidence_id.toString(),
     name: f.title,
     type: f.media_type,
-    file_url: toPublicUrl(f.file_url),
-    thumbnail_url: toPublicUrl(f.thumbnail_url),
+    file_url: signedFileUrl(f.file_url, f.evidence_id, userId),
+    thumbnail_url: signedFileUrl(f.thumbnail_url, f.evidence_id, userId, "thumb"),
     modified_at: f.collected_at?.toISOString() ?? null,
   }));
 }

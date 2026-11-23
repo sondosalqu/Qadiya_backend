@@ -20,8 +20,10 @@ const UPLOADS_DIR = path.resolve("uploads");
 const LEGACY_LOCAL = /^https?:\/\/(localhost|127\.0\.0\.1|\d{1,3}(\.\d{1,3}){3})(:\d+)?\/uploads\//i;
 
 // بيرجع المفتاح إذا الملف عنا، أو null إذا رابط خارجي
-function toKey(stored: string): string | null {
+// "/media/abc.jpg" (ملفات سندس) بنفس مجلد uploads، فمفتاحها "abc.jpg"
+export function toKey(stored: string): string | null {
   if (LEGACY_LOCAL.test(stored)) return stored.replace(LEGACY_LOCAL, "");
+  if (stored.startsWith("/media/")) return stored.slice("/media/".length);
   if (/^https?:\/\//i.test(stored)) return null; // خارجي (Cloudinary...)
   return stored.replace(/^\/?(uploads\/)?/, ""); // "/uploads/x.png" أو "x.png" ← "x.png"
 }
@@ -55,6 +57,24 @@ export async function readStoredFile(stored: string): Promise<Buffer> {
   } catch {
     throw new HttpError(404, "Image file is missing on the server", "FILE_MISSING");
   }
+}
+
+// المسار الكامل على الديسك لملف عنا، أو null إذا رابط خارجي
+export function localPathOf(stored: string): string | null {
+  const key = toKey(stored);
+  if (key === null) return null;
+  const full = path.resolve(UPLOADS_DIR, key);
+  if (!full.startsWith(UPLOADS_DIR + path.sep)) {
+    throw new HttpError(400, "Invalid file path", "INVALID_PATH");
+  }
+  return full;
+}
+
+// نسخة جديدة من ملف عنا باسم عشوائي (رابط خارجي بيضل زي ما هو)
+export async function copyStoredFile(stored: string, folder: string): Promise<string> {
+  if (toKey(stored) === null) return stored;
+  const ext = path.extname(stored).slice(1).toLowerCase() || "bin";
+  return saveFile(await readStoredFile(stored), folder, ext);
 }
 
 // حفظ ملف باسم ثابت (مثلاً لقطات الفيديو: نفس اللقطة = نفس الملف). بيرجع المفتاح.

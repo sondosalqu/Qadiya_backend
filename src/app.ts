@@ -7,6 +7,7 @@ import { prisma } from "./lib/prisma.js";
 import { uploadDir } from "./services/storage.service.js";
 import { apiRouter } from "./routes/index.js";
 import { errorHandler, notFoundHandler } from "./middleware/errorHandler.js";
+import { blockProtectedFiles } from "./middleware/protectFiles.js";
 
 export function createApp() {
   const app = express();
@@ -15,6 +16,8 @@ export function createApp() {
     typeof value === "bigint" ? value.toString() : value
   );
   app.use(helmet());
+  // ملفات جوا الحاويات (seeds) ما بتنفتح مباشرة، بس من /api/files الموقّع
+  app.use(["/uploads", "/media"], blockProtectedFiles);
 
   // صور وفيديوهات القضايا. الأسامي UUID، فالرابط ما بيكشف شو بالملف.
   // cross-origin: عشان الويب (3000) والموبايل يقدروا يعرضوها من السيرفر (4000)
