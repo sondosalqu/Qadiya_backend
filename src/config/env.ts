@@ -18,6 +18,17 @@ const EnvSchema = z.object({
   // خدمة الـAI (Python) ورابط السيرفر اللي بتنبني منه روابط الملفات (toPublicUrl)
   AI_SERVICE_URL: z.string().url().default("http://localhost:8000"),
   PUBLIC_BASE_URL: z.string().url().default("http://localhost:4000"),
+  // مفتاح توقيع روابط الملفات الحساسة (src/utils/signedFiles.ts). فاضي = التوقيع مش مفعّل.
+  // لازم يكون مفتاح عشوائي طويل ومختلف عن JWT_SECRET:  node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
+  FILE_URL_SECRET: z.preprocess((v) => (v === "" ? undefined : v), z.string().optional()),
+}).superRefine((e, ctx) => {
+  const s = e.FILE_URL_SECRET;
+  if (s === undefined) return;
+  const bad = (message: string) => ctx.addIssue({ code: "custom", path: ["FILE_URL_SECRET"], message });
+  if (s.length < 32) bad("FILE_URL_SECRET must be at least 32 characters");
+  if (s === e.JWT_SECRET) bad("FILE_URL_SECRET must not be the same as JWT_SECRET");
+  if (new Set(s).size < 12) bad("FILE_URL_SECRET is too simple: use a random value");
+  if (/change|secret|example|placeholder|your|default|password|qadiya/i.test(s)) bad("FILE_URL_SECRET looks like a placeholder: use a random value");
 });
 
 const parsed = EnvSchema.safeParse(process.env);

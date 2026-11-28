@@ -62,9 +62,30 @@ Things that must be done before they become a problem. Each item says why and wh
   (the Neon branch `test`) and refuses the endpoints of `DATABASE_URL` and `RESTORE_DATABASE_URL`
   (`tests/api/test-database.ts`), and a filter on an id that may be missing goes through a guard (`ours()`).
 
+## Signed file links (protectedFiles) — finish with Maiar
+
+Ready and tested (`tests/api/file-access.test.ts`): `src/utils/signedFiles.ts` (HMAC links, `FILE_URL_SECRET`),
+`src/middleware/protectedFiles.ts` (a sensitive file only with a valid signature, fails closed), signed links in
+`case-file.service.ts` and the admin media routes. The guard is mounted only by `createApp({ protectFiles: true })`.
+Three changes in Maiar's files are needed before it is turned on (review them with her first):
+
+- [ ] **`storage.service.ts` → `toPublicUrl`**: return `signFileLink(link)` instead of the plain link, so every file link
+  her endpoints send (scene image, device files, pages, findings, enhance) is signed. Until then, turning the guard on
+  would break those images.
+- [ ] **`scene.service.ts` → `inspectPoint`**: when a player opens a device (DEV-/DOC-/BOOK-), record it once in
+  `progress_activity` (`action_type 'open_container'`, `points_delta 0`, `ref_evidence_id` = the device exhibit,
+  `idempotency_key 'open_container:<clue_id>'`). No migration needed.
+- [ ] **`finding.service.ts` → `loadDeviceFileForPlayer`**: also require that row for THIS player's progress
+  (device from `container_clue_id`, or the clue whose code is `collected_location` for the older seeds); otherwise 404.
+  `getPageLines`, the three device finding kinds and enhance all go through it. Keep the `is_hidden_initially` check.
+- [ ] Then: set `FILE_URL_SECRET` in `.env` (random, not `JWT_SECRET`), call `createApp({ protectFiles: true })` in
+  `src/server.ts`, and turn the six `it.todo` device tests in `file-access.test.ts` into real tests.
+- Known limit: a signed link works for whoever holds it until it expires (6 hours). `<img>` cannot send a token.
+
 ## Before the hand-in
 
 - [ ] **Hidden files must come from an endpoint that checks access, not from the open `/uploads`.**
+  → being done with signed links, see "Signed file links" above.
   A file of a hidden item (Part B), or of an exhibit inside a locked device, can be opened by anyone who
   has its link, because `/uploads` (and `/media`) are served without any check. The seed files have names
   that can be guessed (`test-usb/page_1.png`). Serve these files through an endpoint that checks the

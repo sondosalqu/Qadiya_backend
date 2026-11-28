@@ -7,9 +7,20 @@ import { prisma } from "./lib/prisma.js";
 import { uploadDir } from "./services/storage.service.js";
 import { apiRouter } from "./routes/index.js";
 import { errorHandler, notFoundHandler } from "./middleware/errorHandler.js";
+import { protectedFiles } from "./middleware/protectedFiles.js";
 
-export function createApp() {
+export interface AppOptions {
+  /** Guard /media and /uploads: sensitive files only with a signed link (middleware/protectedFiles.ts).
+      Off by default until every place that sends file links signs them (docs/TODO.md). */
+  protectFiles?: boolean;
+}
+
+export function createApp(options: AppOptions = {}) {
   const app = express();
+  // a signed file must not be kept 7 days by a shared cache (protectedFiles sets res.locals.signedFile)
+  const noStoreIfSigned = (res: express.Response) => {
+    if (res.locals.signedFile) res.setHeader("Cache-Control", "private, no-store");
+  };
 
   app.set("json replacer", (_key: string, value: unknown) =>
     typeof value === "bigint" ? value.toString() : value
@@ -21,7 +32,8 @@ export function createApp() {
   app.use(
     "/media",
     (_req, res, next) => { res.setHeader("Cross-Origin-Resource-Policy", "cross-origin"); next(); },
-    express.static(uploadDir, { index: false, dotfiles: "deny", maxAge: "7d" }),     // ملف مش موجود → 404 العادي
+    ...(options.protectFiles ? [protectedFiles(uploadDir)] : []),
+    express.static(uploadDir, { index: false, dotfiles: "deny", maxAge: "7d", setHeaders: noStoreIfSigned }),     // ملف مش موجود → 404 العادي
   );
   // بس الـorigins اللي بـCORS_ORIGINS (مفصولة بفاصلة).
   // وقت التطوير كمان أي عنوان على الشبكة المحلية، لأنه IP الجهاز بيتغيّر (مش بالـproduction)
@@ -44,8 +56,12 @@ export function createApp() {
   // ملفات ميار (findings، enhance، seeds) بمفاتيح تحت /uploads. و /media تبعي. الاثنين لحد ما نوحّد (المرحلة 5)
   app.use(
     "/uploads",
+    ...(options.protectFiles ? [protectedFiles("uploads")] : []),
     express.static("uploads", {
-      setHeaders: (res) => res.set("Cross-Origin-Resource-Policy", "cross-origin"),
+      setHeaders: (res) => {
+        res.set("Cross-Origin-Resource-Policy", "cross-origin");
+        noStoreIfSigned(res);
+      },
     }),
   );
 

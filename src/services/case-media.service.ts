@@ -2,6 +2,7 @@ import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
 import { checkVideo, kindOf, processImage, type MediaKind } from "../utils/media.js";
 import { removeUrls, storage } from "./storage.service.js";
+import { signFileLink } from "../utils/signedFiles.js";
 
 /* =====================================================================
    صور وفيديوهات القضية (للأدمن، بعد Save as draft وقبل Publish)
@@ -193,6 +194,12 @@ export async function uploadBulk(caseId: bigint, files: UploadFile[]) {
     }
   }
   return { matched, unmatched, failed };
+}
+
+/** The links an admin gets (signed: a Part B image must still preview in the media step).
+    Only for the admin routes, which check the role first. The stored links stay unsigned. */
+export function forAdmin<T extends { url: string | null; thumbnail_url: string | null }>(x: T): T {
+  return { ...x, url: signFileLink(x.url), thumbnail_url: signFileLink(x.thumbnail_url) };
 }
 
 /** every stored file of a case (to delete them with the case) */
