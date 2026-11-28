@@ -7,6 +7,10 @@ export const sceneParamsSchema = z.object({
     .transform((v) => BigInt(v)),
 });
 
+export const listScenesQuerySchema = z.object({
+  caseId: z.string().regex(/^\d+$/, "Case id must be a number").transform((v) => BigInt(v)),
+});
+
 export const inspectBodySchema = z.object({
   x: z.number().min(0).max(1),
   y: z.number().min(0).max(1),

@@ -58,6 +58,35 @@ export async function loadSceneForPlayer(userId: bigint, sceneId: bigint) {
 }
 
 
+export async function listScenesForPlayer(userId: bigint, caseId: bigint) {
+  const progress = await getPlayerProgress(userId, caseId);
+
+  const unlocked = await prisma.progress_unlocks.findMany({
+    where: { progress_id: progress.progress_id, unlock_rules: { unlock_scene_id: { not: null } } },
+    select: { unlock_rules: { select: { unlock_scene_id: true } } },
+  });
+  const unlockedIds = unlocked.map((u) => u.unlock_rules.unlock_scene_id!);
+
+  const scenes = await prisma.crime_scenes.findMany({
+    where: {
+      case_id: caseId,
+      OR: [{ is_hidden_initially: false }, { scene_id: { in: unlockedIds } }],
+    },
+    orderBy: [{ display_order: "asc" }, { scene_id: "asc" }],
+    select: { scene_id: true, code: true, title: true, image_url: true },
+  });
+
+  return {
+    scenes: scenes.map((s) => ({
+      scene_id: s.scene_id.toString(),
+      code: s.code,
+      title: s.title,
+      has_image: Boolean(s.image_url),
+    })),
+  };
+}
+
+
 export function splitDetails(text: string | null) {
   if (!text) return { title: null, details: null };
   const i = text.indexOf(". ");

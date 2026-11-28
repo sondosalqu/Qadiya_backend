@@ -1,9 +1,10 @@
 import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
+import { toPublicUrl } from "./storage.service.js";
 
 
 export async function listMyCases(userId: bigint) {
-  return prisma.$queryRaw`
+  const rows = await prisma.$queryRaw<{ cover_image_url: string | null }[]>`
     SELECT c.case_id, c.case_number, c.title, c.short_description,
            c.priority, c.incident_location, c.incident_at, c.cover_image_url,
            p.progress_id,
@@ -22,6 +23,7 @@ export async function listMyCases(userId: bigint) {
             ELSE 2 END,
        COALESCE(p.last_activity_at, c.created_at) DESC
   `;
+  return rows.map((r) => ({ ...r, cover_image_url: toPublicUrl(r.cover_image_url) }));
 }
 
 

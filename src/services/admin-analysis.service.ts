@@ -5,8 +5,6 @@ import { formatTime, getFrame } from "./frame.service.js";
 import { toPublicUrl } from "./storage.service.js";
 
 
-
-
 async function loadEvidence(evidenceId: bigint) {
   const file = await prisma.evidence_items.findUnique({
     where: { evidence_id: evidenceId },

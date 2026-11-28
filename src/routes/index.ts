@@ -1,7 +1,6 @@
 import { Router } from "express";
 import { authRouter } from "./auth.routes.js";
 
-
 import { casesRouter } from "./cases.routes.js";
 import { adminCasesRouter } from "./admin-cases.routes.js";
 import { sceneRouter } from "./scene.routes.js";

@@ -5,7 +5,6 @@ import {
 } from "../validators/admin-analysis.validator.js";
 import * as analysis from "../services/admin-analysis.service.js";
 
-
 export async function evidenceLines(req: Request, res: Response) {
   const { evidenceId } = evidenceParamsSchema.parse(req.params);
   res.json(await analysis.evidenceLines(evidenceId));

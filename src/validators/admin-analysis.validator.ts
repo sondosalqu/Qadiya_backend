@@ -1,6 +1,5 @@
 import { z } from "zod";
 
-
 const id = (label: string) =>
   z
     .string()
