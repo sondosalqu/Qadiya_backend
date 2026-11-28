@@ -1,0 +1,597 @@
+{
+ "_note": "Written by hand from reading each Word file, BEFORE running the algorithm. Names are used instead of keys so that the golden answer does not depend on how the algorithm numbers things.",
+ "QD-003_The_Night_Bus": {
+  "set": "dev",
+  "accept": true,
+  "case": {
+   "case_number": "QD-003",
+   "title": "The Night Bus",
+   "priority": "high",
+   "victim": "Khaled Nimer"
+  },
+  "persons": [
+   [
+    "Khaled Nimer",
+    "victim",
+    false
+   ],
+   [
+    "Ward Nimer",
+    "suspect",
+    false
+   ],
+   [
+    "Basel Taha",
+    "suspect",
+    false
+   ],
+   [
+    "Samah Odeh",
+    "witness",
+    false
+   ]
+  ],
+  "evidence": [
+   [
+    "E-01",
+    "object",
+    false
+   ],
+   [
+    "E-02",
+    "object",
+    false
+   ],
+   [
+    "E-03",
+    "video",
+    false
+   ],
+   [
+    "E-06",
+    "digital",
+    false
+   ],
+   [
+    "E-04",
+    "object",
+    true
+   ],
+   [
+    "E-05",
+    "document",
+    true
+   ]
+  ],
+  "statements": [
+   [
+    "Ward Nimer",
+    "narrative",
+    false
+   ],
+   [
+    "Basel Taha",
+    "qa",
+    false
+   ],
+   [
+    "Samah Odeh",
+    "narrative",
+    false
+   ],
+   [
+    "Basel Taha",
+    "qa",
+    true
+   ]
+  ],
+  "posts": [],
+  "culprits": [
+   "Basel Taha"
+  ],
+  "eliminated": [],
+  "timeline": [
+   [
+    "22:55",
+    "E-03"
+   ],
+   [
+    "23:10",
+    "E-03"
+   ],
+   [
+    "23:20",
+    "E-01"
+   ],
+   [
+    "23:35",
+    "E-02"
+   ]
+  ],
+  "importance": {
+   "E-03": "critical",
+   "E-01": "critical",
+   "E-04": "critical",
+   "E-05": "supporting",
+   "E-06": "red_herring"
+  }
+ },
+ "QD-004_The_Vineyard": {
+  "set": "dev",
+  "accept": true,
+  "case": {
+   "case_number": "QD-004",
+   "title": "The Vineyard",
+   "priority": "medium",
+   "victim": "Hani Saleem"
+  },
+  "persons": [
+   [
+    "Hani Saleem",
+    "victim",
+    false
+   ],
+   [
+    "Lina Saleem",
+    "suspect",
+    false
+   ],
+   [
+    "Jamal Khoury",
+    "suspect",
+    false
+   ],
+   [
+    "Odai Hasan",
+    "witness",
+    false
+   ]
+  ],
+  "evidence": [
+   [
+    "E-01",
+    "object",
+    false
+   ],
+   [
+    "E-02",
+    "object",
+    false
+   ],
+   [
+    "E-03",
+    "document",
+    false
+   ],
+   [
+    "E-04",
+    "image",
+    false
+   ],
+   [
+    "E-05",
+    "object",
+    true
+   ]
+  ],
+  "statements": [
+   [
+    "Lina Saleem",
+    "narrative",
+    false
+   ],
+   [
+    "Jamal Khoury",
+    "qa",
+    false
+   ]
+  ],
+  "posts": [],
+  "culprits": [
+   "Jamal Khoury"
+  ],
+  "eliminated": [],
+  "timeline": [
+   [
+    "05:40",
+    "E-04"
+   ],
+   [
+    "05:50",
+    "E-01"
+   ]
+  ],
+  "importance": {
+   "E-04": "critical",
+   "E-05": "critical",
+   "E-01": "critical",
+   "E-03": "critical",
+   "E-02": "red_herring"
+  }
+ },
+ "QD-005_The_Pharmacy": {
+  "set": "dev",
+  "accept": true,
+  "case": {
+   "case_number": "QD-005",
+   "title": "The Pharmacy",
+   "priority": "critical",
+   "victim": "Ziad Hamdan",
+   "incident_at": "2026-10-28T21:55:00+02:00"
+  },
+  "persons": [
+   [
+    "Ziad Hamdan",
+    "victim",
+    false
+   ],
+   [
+    "Huda Hamdan",
+    "suspect",
+    false
+   ],
+   [
+    "Tariq Mansour",
+    "suspect",
+    false
+   ],
+   [
+    "Adel Kharouf",
+    "witness",
+    false
+   ]
+  ],
+  "evidence": [
+   [
+    "E-01",
+    "object",
+    false
+   ],
+   [
+    "E-02",
+    "document",
+    false
+   ],
+   [
+    "E-03",
+    "video",
+    false
+   ],
+   [
+    "E-04",
+    "digital",
+    false
+   ],
+   [
+    "E-05",
+    "document",
+    true
+   ]
+  ],
+  "statements": [
+   [
+    "Huda Hamdan",
+    "narrative",
+    false
+   ],
+   [
+    "Tariq Mansour",
+    "qa",
+    false
+   ],
+   [
+    "Adel Kharouf",
+    "narrative",
+    false
+   ]
+  ],
+  "posts": [],
+  "culprits": [
+   "Tariq Mansour"
+  ],
+  "eliminated": [
+   "Huda Hamdan"
+  ],
+  "timeline": [
+   [
+    "21:40",
+    "E-03"
+   ],
+   [
+    "21:55",
+    "E-01"
+   ],
+   [
+    "22:10",
+    "E-03"
+   ]
+  ],
+  "importance": {
+   "E-03": "critical",
+   "E-01": "critical",
+   "E-02": "supporting",
+   "E-05": "supporting",
+   "E-04": "red_herring"
+  }
+ },
+ "QD-006A_Solution_In_Part_B": {
+  "set": "heldout",
+  "accept": false,
+  "reject_codes_any": [
+   "MISSING_PART_C",
+   "FINAL_REPORT_OUTSIDE_PART_C",
+   "MISSING_FINAL_REPORT"
+  ]
+ },
+ "QD-006B_Broken_Solution": {
+  "set": "heldout",
+  "accept": false,
+  "reject_codes_any": [
+   "FINAL_REPORT_INCOMPLETE",
+   "UNKNOWN_CULPRIT",
+   "UNKNOWN_EVIDENCE_IN_SOLUTION"
+  ]
+ },
+ "QD-007_The_Wedding_Hall": {
+  "set": "heldout",
+  "accept": true,
+  "case": {
+   "case_number": "QD-007",
+   "title": "The Wedding Hall",
+   "priority": "high",
+   "victim": "Ahmad Al-Masri"
+  },
+  "persons": [
+   [
+    "Ahmad Al-Masri",
+    "victim",
+    false
+   ],
+   [
+    "Mahmoud Al-Masri",
+    "suspect",
+    false
+   ],
+   [
+    "Mona Al-Masri",
+    "witness",
+    false
+   ],
+   [
+    "Yasser Abu Hamdeh",
+    "suspect",
+    false
+   ],
+   [
+    "Dana Qasem",
+    "witness",
+    false
+   ],
+   [
+    "Hiba Darraj",
+    "witness",
+    true
+   ]
+  ],
+  "scenes": 2,
+  "evidence": [
+   [
+    "E-01",
+    "object",
+    false
+   ],
+   [
+    "E-02",
+    "object",
+    false
+   ],
+   [
+    "E-03",
+    "digital",
+    false
+   ],
+   [
+    "E-04",
+    "video",
+    false
+   ],
+   [
+    "E-05",
+    "digital",
+    true
+   ],
+   [
+    "E-06",
+    "object",
+    true
+   ]
+  ],
+  "statements": [
+   [
+    "Mahmoud Al-Masri",
+    "qa",
+    false
+   ],
+   [
+    "Mona Al-Masri",
+    "narrative",
+    false
+   ],
+   [
+    "Yasser Abu Hamdeh",
+    "narrative",
+    false
+   ],
+   [
+    "Hiba Darraj",
+    "narrative",
+    true
+   ]
+  ],
+  "posts": [
+   [
+    "Dana Qasem",
+    [
+     "Mona Al-Masri",
+     "Ahmad Al-Masri"
+    ]
+   ],
+   [
+    "Mahmoud Al-Masri",
+    []
+   ]
+  ],
+  "culprits": [
+   "Mahmoud Al-Masri",
+   "Yasser Abu Hamdeh"
+  ],
+  "eliminated": [
+   "Mona Al-Masri",
+   "Dana Qasem"
+  ],
+  "timeline": [
+   [
+    "22:30",
+    "E-03"
+   ],
+   [
+    "22:40",
+    "E-04"
+   ],
+   [
+    "22:50",
+    "E-01"
+   ],
+   [
+    "23:05",
+    "E-05"
+   ]
+  ],
+  "importance": {
+   "E-04": "critical",
+   "E-01": "critical",
+   "E-06": "critical",
+   "E-05": "supporting",
+   "POST-02": "supporting",
+   "E-02": "red_herring"
+  }
+ },
+ "QD-008_The_Library": {
+  "set": "heldout",
+  "accept": true,
+  "case": {
+   "case_number": "QD-008",
+   "title": "The Library",
+   "priority": "high",
+   "victim": "Adnan Sabri"
+  },
+  "persons": [
+   [
+    "Adnan Sabri",
+    "victim",
+    false
+   ],
+   [
+    "Reem Sabri",
+    "suspect",
+    false
+   ],
+   [
+    "Issa Hantouli",
+    "suspect",
+    false
+   ],
+   [
+    "Kamal Darwazeh",
+    "suspect",
+    false
+   ],
+   [
+    "Lubna Yassin",
+    "witness",
+    false
+   ]
+  ],
+  "evidence": [
+   [
+    "E-01",
+    "document",
+    false
+   ],
+   [
+    "E-02",
+    "digital",
+    false
+   ],
+   [
+    "E-03",
+    "object",
+    false
+   ],
+   [
+    "E-04",
+    "image",
+    false
+   ],
+   [
+    "E-05",
+    "video",
+    false
+   ],
+   [
+    "E-06",
+    "document",
+    true
+   ]
+  ],
+  "statements": [
+   [
+    "Lubna Yassin",
+    "narrative",
+    false
+   ],
+   [
+    "Issa Hantouli",
+    "narrative",
+    false
+   ],
+   [
+    "Kamal Darwazeh",
+    "qa",
+    false
+   ]
+  ],
+  "posts": [],
+  "culprits": [
+   "Kamal Darwazeh"
+  ],
+  "eliminated": [
+   "Issa Hantouli"
+  ],
+  "timeline": [
+   [
+    "19:05",
+    "E-01"
+   ],
+   [
+    "19:40",
+    "E-02"
+   ],
+   [
+    "19:50",
+    "E-04"
+   ],
+   [
+    "20:10",
+    "E-05"
+   ]
+  ],
+  "importance": {
+   "E-02": "critical",
+   "E-05": "critical",
+   "E-06": "critical",
+   "E-04": "supporting",
+   "E-03": "red_herring"
+  }
+ }
+}

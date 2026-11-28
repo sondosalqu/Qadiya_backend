@@ -1,32 +1,7 @@
--- =====================================================================
---  QADIYA – PostgreSQL Database Schema  (v4)
---  ---------------------------------------------------------------------
---  Design principle: the database is split into 3 layers
---    (A) Accounts & Assignment  – users, cases assigned to them
---    (B) Case Content           – authored by the Admin, shared by every
---                                 player of the case (read-only in game)
---    (C) Player State           – everything one investigator creates
---                                 while playing; always hangs off
---                                 case_progress (one row per user+case)
---    (D) Ground Truth & Scoring – the hidden solution; NEVER returned by
---                                 any player-facing API before Submit
---    (E) Integrity              – triggers for "same case / same player"
---                                 rules (player AND admin content)
---                                 + atomic, idempotent points spending
---
---  Conventions
---    * PK  = <table>_id  BIGINT identity
---    * "exclusive arc" = several nullable FKs + CHECK num_nonnulls(...)=1
---      used instead of (source_type, source_id) so every reference
---      has a real FOREIGN KEY.
---    * Image coordinates are normalised 0..1 (independent of screen size)
--- =====================================================================
+====================================================================
 
 BEGIN;
 
--- ---------------------------------------------------------------------
--- (A) ACCOUNTS & ASSIGNMENT
--- ---------------------------------------------------------------------
 
 CREATE TABLE users (
     user_id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
