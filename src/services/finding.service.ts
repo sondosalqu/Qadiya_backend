@@ -1,4 +1,5 @@
 import { prisma } from "../lib/prisma.js";
+import type { Prisma } from "../generated/prisma/client.js";
 import { HttpError } from "../utils/HttpError.js";
 import {
   containerKind,
@@ -13,7 +14,7 @@ import { cropImage, ocrImage, padBox, type Box } from "./ai.service.js";
 import { getCachedOcr } from "./ocr.service.js";
 import { hasOpenedContainer, isLockedFor } from "./lock.service.js";
 import { formatTime, getFrame, loadVideoForPlayer } from "./frame.service.js";
-import { copyStoredFile, readStoredFile, saveFile, toPublicUrl } from "./storage.service.js";
+import { copyStoredFile, readStoredFile, removeStoredFile, saveFile, toPublicUrl } from "./storage.service.js";
 import type { SaveFindingInput } from "../validators/finding.validator.js";
 
 
@@ -33,11 +34,39 @@ type NewFinding = {
   matchedRegionId?: bigint;
   clueId?: bigint;
   ocrText?: string;
+
+  findExisting?: (db: Db) => Promise<SavedResult | null>;
 };
+
+type Db = Prisma.TransactionClient;
+
+type SavedResult = {
+  finding_id: string;
+  display_code: string;
+  title: string;
+  image_url: string | null;
+  already_saved: true;
+  notifications: string[];
+  text?: string;
+};
+
+// انرمت من createFinding لما نلاقي إنه نفس الإشي انحفظ بطلب تاني بنفس اللحظة
+class DuplicateFinding extends Error {
+  constructor(readonly existing: SavedResult) {
+    super("Finding already saved");
+  }
+}
 
 
 export async function createFinding(f: NewFinding) {
   return prisma.$transaction(async (tx) => {
+   
+    await tx.$queryRaw`SELECT 1 FROM case_progress WHERE progress_id = ${f.progressId} FOR UPDATE`;
+    if (f.findExisting) {
+      const existing = await f.findExisting(tx);
+      if (existing) throw new DuplicateFinding(existing);
+    }
+
     const progress = await tx.case_progress.update({
       where: { progress_id: f.progressId },
       data: { finding_seq: { increment: 1 }, last_activity_at: new Date() },
@@ -91,6 +120,18 @@ export async function createFinding(f: NewFinding) {
 
     return { evidenceId: evidence.evidence_id, displayCode };
   });
+}
+
+async function createUnlessSaved(f: NewFinding, tempFiles: (string | null | undefined)[]) {
+  try {
+    return { created: await createFinding(f), existing: null };
+  } catch (err) {
+    if (!(err instanceof DuplicateFinding)) throw err;
+    for (const file of new Set(tempFiles)) {
+      if (file) await removeStoredFile(file).catch(() => undefined);
+    }
+    return { created: null, existing: err.existing };
+  }
 }
 
 
@@ -156,30 +197,32 @@ async function cropAndStore(stored: string, box: Box) {
 async function saveDeviceFile(userId: bigint, evidenceId: bigint) {
   const { file, progress } = await loadDeviceFileForPlayer(userId, evidenceId);
 
-  const existing = await prisma.findings.findFirst({
-    where: {
-      progress_id: progress.progress_id,
-      src_evidence_id: file.evidence_id,
-      created_via: "manual",
-      sel_x: null,
-    },
-    select: {
-      evidence_id: true,
-      display_code: true,
-      
-      evidence_items_findings_evidence_id_progress_idToevidence_items: { select: { file_url: true } },
-    },
-  });
-  if (existing) {
+  const findExisting = async (db: Db = prisma): Promise<SavedResult | null> => {
+    const existing = await db.findings.findFirst({
+      where: {
+        progress_id: progress.progress_id,
+        src_evidence_id: file.evidence_id,
+        created_via: "manual",
+        sel_x: null,
+      },
+      select: {
+        evidence_id: true,
+        display_code: true,
+        evidence_items_findings_evidence_id_progress_idToevidence_items: { select: { file_url: true } },
+      },
+    });
+    if (!existing) return null;
     return {
       finding_id: existing.evidence_id.toString(),
       display_code: existing.display_code,
       title: file.title,
       image_url: toPublicUrl(existing.evidence_items_findings_evidence_id_progress_idToevidence_items.file_url),
       already_saved: true,
-      notifications: [] as string[],
+      notifications: [],
     };
-  }
+  };
+  const before = await findExisting();
+  if (before) return before;
 
   const fileUrl = file.file_url ? await copyStoredFile(file.file_url, "findings") : null;
   const thumbnailUrl =
@@ -189,17 +232,23 @@ async function saveDeviceFile(userId: bigint, evidenceId: bigint) {
         ? fileUrl
         : null;
 
-  const created = await createFinding({
-    progressId: progress.progress_id,
-    caseId: file.case_id,
-    title: file.title,
-    description: file.description,
-    mediaType: file.media_type,
-    fileUrl,
-    thumbnailUrl,
-    createdVia: "manual",
-    srcEvidenceId: file.evidence_id,
-  });
+  const { created, existing } = await createUnlessSaved(
+    {
+      progressId: progress.progress_id,
+      caseId: file.case_id,
+      title: file.title,
+      description: file.description,
+      mediaType: file.media_type,
+      fileUrl,
+      thumbnailUrl,
+      createdVia: "manual",
+      srcEvidenceId: file.evidence_id,
+      findExisting,
+    },
+
+    [fileUrl !== file.file_url ? fileUrl : null, thumbnailUrl !== file.thumbnail_url ? thumbnailUrl : null],
+  );
+  if (!created) return existing!;
 
   return {
     finding_id: created.evidenceId.toString(),
@@ -224,45 +273,53 @@ async function saveSceneObject(
   const { title, details } = splitDetails(region.observed_details);
   const name = title ?? "Scene object";
 
-  const existing = await prisma.findings.findFirst({
-    where: {
-      progress_id: progress.progress_id,
-      src_scene_id: scene.scene_id,
-      matched_region_id: region.region_id,
-      sel_x: null,
-    },
-    select: { evidence_id: true, display_code: true, crop_url: true },
-  });
-  if (existing) {
+  const findExisting = async (db: Db = prisma): Promise<SavedResult | null> => {
+    const existing = await db.findings.findFirst({
+      where: {
+        progress_id: progress.progress_id,
+        src_scene_id: scene.scene_id,
+        matched_region_id: region.region_id,
+        sel_x: null,
+      },
+      select: { evidence_id: true, display_code: true, crop_url: true },
+    });
+    if (!existing) return null;
     return {
       finding_id: existing.evidence_id.toString(),
       display_code: existing.display_code,
       title: name,
       image_url: toPublicUrl(existing.crop_url),
       already_saved: true,
-      notifications: [] as string[],
+      notifications: [],
     };
-  }
+  };
+  const before = await findExisting();
+  if (before) return before;
 
   const cropKey = await cropAndStore(
     scene.image_url,
     padBox({ x: region.x.toNumber(), y: region.y.toNumber(), w: region.w.toNumber(), h: region.h.toNumber() }),
   );
 
-  const created = await createFinding({
-    progressId: progress.progress_id,
-    caseId: scene.case_id,
-    title: name,
-    description: details,
-    mediaType: "object",
-    fileUrl: cropKey,
-    thumbnailUrl: cropKey,
-    createdVia: "scene_selection",
-    srcSceneId: scene.scene_id,
-    cropKey,
-    matchedRegionId: region.region_id,
-    clueId: region.clue_id ?? undefined,
-  });
+  const { created, existing } = await createUnlessSaved(
+    {
+      progressId: progress.progress_id,
+      caseId: scene.case_id,
+      title: name,
+      description: details,
+      mediaType: "object",
+      fileUrl: cropKey,
+      thumbnailUrl: cropKey,
+      createdVia: "scene_selection",
+      srcSceneId: scene.scene_id,
+      cropKey,
+      matchedRegionId: region.region_id,
+      clueId: region.clue_id ?? undefined,
+      findExisting,
+    },
+    [cropKey],
+  );
+  if (!created) return existing!;
 
   const notifications = region.clue_id
     ? await unlockByClue(progress.progress_id, scene.case_id, region.clue_id)
@@ -285,8 +342,8 @@ async function findSameSelection(opts: {
   title: string;
   sel: Box;
   matchedRegionId?: bigint | null;
-}) {
-  const rows = await prisma.findings.findMany({
+}, db: Db = prisma): Promise<SavedResult | null> {
+  const rows = await db.findings.findMany({
     where: {
       progress_id: opts.progressId,
       ...opts.src,
@@ -329,7 +386,7 @@ async function findSameSelection(opts: {
     title: same.evidence_items_findings_evidence_id_progress_idToevidence_items.title,
     image_url: toPublicUrl(same.crop_url),
     already_saved: true,
-    notifications: [] as string[],
+    notifications: [],
     ...(same.ocr_text ? { text: same.ocr_text } : {}),
   };
 }
@@ -340,33 +397,43 @@ async function saveSceneArea(userId: bigint, input: { scene_id: bigint } & Box) 
 
   const match = await matchRegion({ scene_id: scene.scene_id }, sel);
 
-  const again = await findSameSelection({
-    progressId: progress.progress_id,
-    src: { src_scene_id: scene.scene_id },
-    createdVia: "scene_selection",
-    title: "Scene selection",
-    sel,
-    matchedRegionId: match?.region_id,
-  });
+  const same = (db: Db = prisma) =>
+    findSameSelection(
+      {
+        progressId: progress.progress_id,
+        src: { src_scene_id: scene.scene_id },
+        createdVia: "scene_selection",
+        title: "Scene selection",
+        sel,
+        matchedRegionId: match?.region_id,
+      },
+      db,
+    );
+  const again = await same();
   if (again) return again;
 
   const cropKey = await cropAndStore(scene.image_url, sel);
 
-  const created = await createFinding({
-    progressId: progress.progress_id,
-    caseId: scene.case_id,
-    title: "Scene selection", 
-    description: null,
-    mediaType: "image",
-    fileUrl: cropKey,
-    thumbnailUrl: cropKey,
-    createdVia: "scene_selection",
-    srcSceneId: scene.scene_id,
-    sel,
-    cropKey,
-    matchedRegionId: match?.region_id,
-    clueId: match?.clue_id ?? undefined,
-  });
+  const { created, existing } = await createUnlessSaved(
+    {
+      progressId: progress.progress_id,
+      caseId: scene.case_id,
+      title: "Scene selection", 
+      description: null,
+      mediaType: "image",
+      fileUrl: cropKey,
+      thumbnailUrl: cropKey,
+      createdVia: "scene_selection",
+      srcSceneId: scene.scene_id,
+      sel,
+      cropKey,
+      matchedRegionId: match?.region_id,
+      clueId: match?.clue_id ?? undefined,
+      findExisting: same,
+    },
+    [cropKey],
+  );
+  if (!created) return existing!;
 
   const notifications = match?.clue_id
     ? await unlockByClue(progress.progress_id, scene.case_id, match.clue_id)
@@ -394,33 +461,43 @@ async function saveFileArea(userId: bigint, input: { evidence_id: bigint } & Box
   const match = await matchRegion({ evidence_id: file.evidence_id }, sel);
   const title = `Selection · ${file.title}`;
 
-  const again = await findSameSelection({
-    progressId: progress.progress_id,
-    src: { src_evidence_id: file.evidence_id },
-    createdVia: "manual",
-    title,
-    sel,
-    matchedRegionId: match?.region_id,
-  });
+  const same = (db: Db = prisma) =>
+    findSameSelection(
+      {
+        progressId: progress.progress_id,
+        src: { src_evidence_id: file.evidence_id },
+        createdVia: "manual",
+        title,
+        sel,
+        matchedRegionId: match?.region_id,
+      },
+      db,
+    );
+  const again = await same();
   if (again) return again;
 
   const cropKey = await cropAndStore(file.file_url, sel);
 
-  const created = await createFinding({
-    progressId: progress.progress_id,
-    caseId: file.case_id,
-    title,
-    description: null,
-    mediaType: "image",
-    fileUrl: cropKey,
-    thumbnailUrl: cropKey,
-    createdVia: "manual",
-    srcEvidenceId: file.evidence_id,
-    sel,
-    cropKey,
-    matchedRegionId: match?.region_id,
-    clueId: match?.clue_id ?? undefined,
-  });
+  const { created, existing } = await createUnlessSaved(
+    {
+      progressId: progress.progress_id,
+      caseId: file.case_id,
+      title,
+      description: null,
+      mediaType: "image",
+      fileUrl: cropKey,
+      thumbnailUrl: cropKey,
+      createdVia: "manual",
+      srcEvidenceId: file.evidence_id,
+      sel,
+      cropKey,
+      matchedRegionId: match?.region_id,
+      clueId: match?.clue_id ?? undefined,
+      findExisting: same,
+    },
+    [cropKey],
+  );
+  if (!created) return existing!;
 
   const notifications = match?.clue_id
     ? await unlockByClue(progress.progress_id, file.case_id, match.clue_id)
@@ -497,34 +574,44 @@ async function saveTextSelection(userId: bigint, input: { evidence_id: bigint } 
   const text = lines.join("\n");
   const title = `Text · ${file.title}`;
 
-  const again = await findSameSelection({
-    progressId: progress.progress_id,
-    src: { src_evidence_id: file.evidence_id },
-    createdVia: "ocr",
-    title,
-    sel,
-    matchedRegionId: match?.region_id,
-  });
+  const same = (db: Db = prisma) =>
+    findSameSelection(
+      {
+        progressId: progress.progress_id,
+        src: { src_evidence_id: file.evidence_id },
+        createdVia: "ocr",
+        title,
+        sel,
+        matchedRegionId: match?.region_id,
+      },
+      db,
+    );
+  const again = await same();
   if (again) return again;
 
   const cropKey = await cropAndStore(file.file_url, sel); 
 
-  const created = await createFinding({
-    progressId: progress.progress_id,
-    caseId: file.case_id,
-    title,
-    description: text,
-    mediaType: "document",
-    fileUrl: cropKey,
-    thumbnailUrl: cropKey,
-    createdVia: "ocr",
-    srcEvidenceId: file.evidence_id,
-    sel,
-    cropKey,
-    matchedRegionId: match?.region_id,
-    clueId: match?.clue_id ?? undefined,
-    ocrText: text,
-  });
+  const { created, existing } = await createUnlessSaved(
+    {
+      progressId: progress.progress_id,
+      caseId: file.case_id,
+      title,
+      description: text,
+      mediaType: "document",
+      fileUrl: cropKey,
+      thumbnailUrl: cropKey,
+      createdVia: "ocr",
+      srcEvidenceId: file.evidence_id,
+      sel,
+      cropKey,
+      matchedRegionId: match?.region_id,
+      clueId: match?.clue_id ?? undefined,
+      ocrText: text,
+      findExisting: same,
+    },
+    [cropKey],
+  );
+  if (!created) return existing!;
 
   const notifications = match?.clue_id
     ? await unlockByClue(progress.progress_id, file.case_id, match.clue_id)
@@ -642,34 +729,44 @@ async function saveFrameText(userId: bigint, input: { evidence_id: bigint; time:
   const text = lines.join("\n");
   const title = `Text · frame ${at}`;
 
-  const again = await findSameSelection({
-    progressId: progress.progress_id,
-    src: { src_evidence_id: file.evidence_id },
-    createdVia: "ocr",
-    title,
-    sel,
-    matchedRegionId: match?.region_id,
-  });
+  const same = (db: Db = prisma) =>
+    findSameSelection(
+      {
+        progressId: progress.progress_id,
+        src: { src_evidence_id: file.evidence_id },
+        createdVia: "ocr",
+        title,
+        sel,
+        matchedRegionId: match?.region_id,
+      },
+      db,
+    );
+  const again = await same();
   if (again) return again;
 
   const cropKey = await cropAndStore(frame.key, sel);
 
-  const created = await createFinding({
-    progressId: progress.progress_id,
-    caseId: file.case_id,
-    title,
-    description: text,
-    mediaType: "document",
-    fileUrl: cropKey,
-    thumbnailUrl: cropKey,
-    createdVia: "ocr",
-    srcEvidenceId: file.evidence_id,
-    sel,
-    cropKey,
-    matchedRegionId: match?.region_id,
-    clueId: match?.clue_id ?? undefined,
-    ocrText: text,
-  });
+  const { created, existing } = await createUnlessSaved(
+    {
+      progressId: progress.progress_id,
+      caseId: file.case_id,
+      title,
+      description: text,
+      mediaType: "document",
+      fileUrl: cropKey,
+      thumbnailUrl: cropKey,
+      createdVia: "ocr",
+      srcEvidenceId: file.evidence_id,
+      sel,
+      cropKey,
+      matchedRegionId: match?.region_id,
+      clueId: match?.clue_id ?? undefined,
+      ocrText: text,
+      findExisting: same,
+    },
+    [cropKey],
+  );
+  if (!created) return existing!;
 
   const notifications = match?.clue_id
     ? await unlockByClue(progress.progress_id, file.case_id, match.clue_id)

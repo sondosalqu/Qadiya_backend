@@ -57,6 +57,17 @@ export function localPathOf(stored: string): string | null {
   return full;
 }
 
+
+export async function removeStoredFile(stored: string): Promise<void> {
+  const full = localPathOf(stored);
+  if (!full) return;
+  try {
+    await unlink(full);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+}
+
 export async function copyStoredFile(stored: string, folder: string): Promise<string> {
   if (toKey(stored) === null) return stored;
   const ext = path.extname(stored).slice(1).toLowerCase() || "bin";
