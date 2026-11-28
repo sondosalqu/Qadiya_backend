@@ -855,3 +855,5 @@ model email_codes {
 
   @@index([user_id, purpose], map: "ix_email_codes_user")
 }
+
+

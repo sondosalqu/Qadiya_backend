@@ -1,23 +1,21 @@
 import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
 import { toPublicUrl } from "./storage.service.js";
+import { signedFileUrl } from "./file-access.service.js";
+import { isLockedFor, recordContainerOpen, tryUnlock } from "./lock.service.js";
 import type { InspectInput } from "../validators/scene.validator.js";
 
 
 const MAX_TOLERANCE = 0.03;
 
-// أشياء بالمسرح بتفتح نافذة، حسب أول الكود تبع الـclue:
-//   DEV-  جهاز (فلاشة، لابتوب...)  ← ملفات
-//   DOC-  ورقة                     ← صفحات
-//   BOOK- كتاب                     ← صفحات (صفحتين جنب بعض)
-// المحتوى = evidence_items الـcollected_location تبعها = نفس الكود
-export type ContainerKind = "device" | "document" | "book";
+export type ContainerKind = "device" | "document" | "book" | "cctv";
 
 export function containerKind(code: string | null | undefined): ContainerKind | null {
   if (!code) return null;
   if (code.startsWith("DEV-")) return "device";
   if (code.startsWith("DOC-")) return "document";
   if (code.startsWith("BOOK-")) return "book";
+  if (code.startsWith("CCTV-")) return "cctv";
   return null;
 }
 
@@ -52,12 +50,40 @@ export async function loadSceneForPlayer(userId: bigint, sceneId: bigint) {
     if (!unlocked) throw new HttpError(404, "Scene not found", "SCENE_NOT_FOUND");
   }
 
-  // migration v4.4: an imported scene may have no image yet (it is uploaded after the import).
-  // A published case always has them (publish checks it), so this only guards draft data.
+
   const { image_url } = scene;
   if (!image_url) throw new HttpError(409, "This scene has no image yet", "SCENE_WITHOUT_IMAGE");
 
   return { scene: { ...scene, image_url }, progress };
+}
+
+
+export async function listScenesForPlayer(userId: bigint, caseId: bigint) {
+  const progress = await getPlayerProgress(userId, caseId);
+
+  const unlocked = await prisma.progress_unlocks.findMany({
+    where: { progress_id: progress.progress_id, unlock_rules: { unlock_scene_id: { not: null } } },
+    select: { unlock_rules: { select: { unlock_scene_id: true } } },
+  });
+  const unlockedIds = unlocked.map((u) => u.unlock_rules.unlock_scene_id!);
+
+  const scenes = await prisma.crime_scenes.findMany({
+    where: {
+      case_id: caseId,
+      OR: [{ is_hidden_initially: false }, { scene_id: { in: unlockedIds } }],
+    },
+    orderBy: [{ display_order: "asc" }, { scene_id: "asc" }],
+    select: { scene_id: true, code: true, title: true, image_url: true },
+  });
+
+  return {
+    scenes: scenes.map((s) => ({
+      scene_id: s.scene_id.toString(),
+      code: s.code,
+      title: s.title,
+      has_image: Boolean(s.image_url),
+    })),
+  };
 }
 
 
@@ -79,7 +105,7 @@ export async function findRegionAt(sceneId: bigint, x: number, y: number, tolera
   const hits = regions
     .map((r) => ({ r, x: r.x.toNumber(), y: r.y.toNumber(), w: r.w.toNumber(), h: r.h.toNumber() }))
     .filter((b) => {
-      const p = b.r.region_type === "object" ? pad : 0; // الهامش بس للمخفي
+      const p = b.r.region_type === "object" ? pad : 0; 
       return x >= b.x - p && x <= b.x + b.w + p && y >= b.y - p && y <= b.y + b.h + p;
     })
     .sort((a, b) => a.w * a.h - b.w * b.h);
@@ -182,9 +208,44 @@ export async function inspectPoint(userId: bigint, sceneId: bigint, input: Inspe
     return { type: "object" as const, ...base };
   }
 
-  // فتحه = لقاه: بيكشف أي إشي مربوط فيه
+ 
+  if (kind === "device" && (await isLockedFor(progress.progress_id, clue.clue_id))) {
+    return {
+      type: "device" as const,
+      ...base,
+      device: {
+        device_id: clue.clue_id.toString(),
+        kind: clue.code.split("-")[1],
+        label: clue.description ?? clue.title,
+        locked: true,
+        files: [] as Awaited<ReturnType<typeof getContainerFiles>>,
+      },
+      notifications: [] as string[],
+    };
+  }
+
+ 
+  await recordContainerOpen(progress.progress_id, clue);
+
   const notifications = await unlockByClue(progress.progress_id, scene.case_id, clue.clue_id);
-  const files = await getContainerFiles(progress.progress_id, scene.case_id, clue.code);
+  const files = await getContainerFiles(userId, progress.progress_id, scene.case_id, clue.clue_id);
+
+
+  if (kind === "cctv") {
+    return {
+      type: "cctv" as const,
+      ...base,
+      cctv: {
+        camera_id: clue.clue_id.toString(),
+        title: clue.title,
+        label: clue.description ?? clue.title,
+        videos: files
+          .filter((f) => f.type === "video" && f.file_url)
+          .map((f) => ({ evidence_id: f.evidence_id, name: f.name, video_url: f.file_url, recorded_at: f.modified_at })),
+      },
+      notifications,
+    };
+  }
 
   if (kind !== "device") {
     return {
@@ -209,6 +270,36 @@ export async function inspectPoint(userId: bigint, sceneId: bigint, input: Inspe
       device_id: clue.clue_id.toString(),
       kind: clue.code.split("-")[1],
       label: clue.description ?? clue.title,
+      locked: false,
+      files,
+    },
+    notifications,
+  };
+}
+
+export async function unlockDevice(userId: bigint, sceneId: bigint, clueId: bigint, password: string) {
+  const { scene, progress } = await loadSceneForPlayer(userId, sceneId);
+
+  const region = await prisma.image_regions.findFirst({
+    where: { scene_id: scene.scene_id, clue_id: clueId },
+    include: { clues: true },
+  });
+  const clue = region?.clues;
+  if (!clue || containerKind(clue.code) !== "device") {
+    throw new HttpError(404, "Device not found", "DEVICE_NOT_FOUND");
+  }
+
+  await tryUnlock(progress.progress_id, clue.clue_id, clue.title, password);
+  await recordContainerOpen(progress.progress_id, clue);
+
+  const notifications = await unlockByClue(progress.progress_id, scene.case_id, clue.clue_id);
+  const files = await getContainerFiles(userId, progress.progress_id, scene.case_id, clue.clue_id);
+  return {
+    device: {
+      device_id: clue.clue_id.toString(),
+      kind: clue.code.split("-")[1],
+      label: clue.description ?? clue.title,
+      locked: false,
       files,
     },
     notifications,
@@ -216,13 +307,12 @@ export async function inspectPoint(userId: bigint, sceneId: bigint, input: Inspe
 }
 
 
-// ملفات جهاز أو صفحات ورقة/كتاب: الظاهرة من الأول + اللي انكشفت لهاللاعب
-async function getContainerFiles(progressId: bigint, caseId: bigint, containerCode: string) {
+async function getContainerFiles(userId: bigint, progressId: bigint, caseId: bigint, containerClueId: bigint) {
   const files = await prisma.evidence_items.findMany({
     where: {
       case_id: caseId,
       origin_type: "police",
-      collected_location: containerCode,
+      container_clue_id: containerClueId,
       OR: [
         { is_hidden_initially: false },
         { unlock_rules: { some: { progress_unlocks: { some: { progress_id: progressId } } } } },
@@ -239,8 +329,8 @@ async function getContainerFiles(progressId: bigint, caseId: bigint, containerCo
     evidence_id: f.evidence_id.toString(),
     name: f.title,
     type: f.media_type,
-    file_url: toPublicUrl(f.file_url),
-    thumbnail_url: toPublicUrl(f.thumbnail_url),
+    file_url: signedFileUrl(f.file_url, f.evidence_id, userId),
+    thumbnail_url: signedFileUrl(f.thumbnail_url, f.evidence_id, userId, "thumb"),
     modified_at: f.collected_at?.toISOString() ?? null,
   }));
-}
+}
