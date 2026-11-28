@@ -2,19 +2,8 @@ import { timingSafeEqual } from "node:crypto";
 import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
 
-// ─────────────────────────────────────────────────────────────
-// قفل الأجهزة (لابتوب، جوال...) بكلمة سر.
-//
-// - كلمة السر = revealed_text تبع منطقة الجهاز على المسرح.
-//   (هاد العمود للأغراض بالمسرح مش مستعمل لإشي تاني، وما بينبعت للمتصفح أبداً)
-//   إذا فاضي = الجهاز مش مقفول.
-// - "فتحه هاللاعب" = سطر بسجل النشاط progress_activity
-//   (action_type = unlock_device، idempotency_key = unlock:<clue_id>)
-// ─────────────────────────────────────────────────────────────
-
 const unlockKey = (clueId: bigint) => `unlock:${clueId}`;
 
-/** كلمة سر الجهاز، أو null إذا مش مقفول */
 export async function getLockPassword(clueId: bigint): Promise<string | null> {
   const region = await prisma.image_regions.findFirst({
     where: { clue_id: clueId, scene_id: { not: null }, revealed_text: { not: null } },
@@ -32,13 +21,51 @@ export async function isUnlockedFor(progressId: bigint, clueId: bigint) {
   return !!row;
 }
 
-/** مقفول على هاللاعب؟ (فيه كلمة سر، ولسا ما فتحه) */
 export async function isLockedFor(progressId: bigint, clueId: bigint) {
   if (!(await getLockPassword(clueId))) return false;
   return !(await isUnlockedFor(progressId, clueId));
 }
 
-// ── حماية من التخمين: 5 محاولات غلط ← استنى 30 ثانية ──
+
+const openKey = (clueId: bigint) => `open_container:${clueId}`;
+
+
+export async function recordContainerOpen(
+  progressId: bigint,
+  container: { clue_id: bigint; title: string; evidence_id: bigint | null },
+) {
+  const progress = await prisma.case_progress.findUnique({
+    where: { progress_id: progressId },
+    select: { points_remaining: true },
+  });
+  try {
+    await prisma.progress_activity.create({
+      data: {
+        progress_id: progressId,
+        action_type: "open_container",
+        points_delta: 0,
+        points_after: progress?.points_remaining ?? 0,
+        ref_evidence_id: container.evidence_id,
+        description: `Opened ${container.title}`.slice(0, 255),
+        idempotency_key: openKey(container.clue_id),
+      },
+    });
+  } catch (err) {
+
+    if ((err as { code?: string })?.code !== "P2002") throw err;
+  }
+}
+
+
+export async function hasOpenedContainer(progressId: bigint, clueId: bigint) {
+  const row = await prisma.progress_activity.findFirst({
+    where: { progress_id: progressId, idempotency_key: openKey(clueId) },
+    select: { activity_id: true },
+  });
+  return !!row;
+}
+
+
 const MAX_FAILS = 5;
 const COOLDOWN_MS = 30_000;
 const attempts = new Map<string, { fails: number; until: number }>();
@@ -61,17 +88,15 @@ function recordFail(key: string) {
   attempts.set(key, a);
 }
 
-// مقارنة بدون فرق أحرف كبيرة/صغيرة ومسافات بالأطراف، وبوقت ثابت
 function samePassword(given: string, expected: string) {
   const a = Buffer.from(given.trim().toLowerCase());
   const b = Buffer.from(expected.trim().toLowerCase());
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** بيفحص كلمة السر وبيسجل الفتح. بيرمي خطأ إذا غلط. */
 export async function tryUnlock(progressId: bigint, clueId: bigint, title: string, password: string) {
   const expected = await getLockPassword(clueId);
-  if (!expected || (await isUnlockedFor(progressId, clueId))) return; // مش مقفول أو مفتوح من قبل
+  if (!expected || (await isUnlockedFor(progressId, clueId))) return; 
 
   const key = `${progressId}:${clueId}`;
   checkCooldown(key);
@@ -97,7 +122,6 @@ export async function tryUnlock(progressId: bigint, clueId: bigint, title: strin
       },
     });
   } catch (err) {
-    // طلبين صح بنفس اللحظة: التاني بيصطدم بالـunique، وهاد عادي (مفتوح أصلاً)
     if ((err as { code?: string })?.code !== "P2002") throw err;
   }
 }

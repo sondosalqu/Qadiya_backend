@@ -2,7 +2,7 @@ import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
 import { toPublicUrl } from "./storage.service.js";
 import { signedFileUrl } from "./file-access.service.js";
-import { isLockedFor, tryUnlock } from "./lock.service.js";
+import { isLockedFor, recordContainerOpen, tryUnlock } from "./lock.service.js";
 import type { InspectInput } from "../validators/scene.validator.js";
 
 
@@ -105,7 +105,7 @@ export async function findRegionAt(sceneId: bigint, x: number, y: number, tolera
   const hits = regions
     .map((r) => ({ r, x: r.x.toNumber(), y: r.y.toNumber(), w: r.w.toNumber(), h: r.h.toNumber() }))
     .filter((b) => {
-      const p = b.r.region_type === "object" ? pad : 0; // الهامش بس للمخفي
+      const p = b.r.region_type === "object" ? pad : 0; 
       return x >= b.x - p && x <= b.x + b.w + p && y >= b.y - p && y <= b.y + b.h + p;
     })
     .sort((a, b) => a.w * a.h - b.w * b.h);
@@ -208,7 +208,7 @@ export async function inspectPoint(userId: bigint, sceneId: bigint, input: Inspe
     return { type: "object" as const, ...base };
   }
 
-  // جهاز مقفول بكلمة سر: ما بنكشف ولا إشي، ولا حتى أسماء الملفات
+ 
   if (kind === "device" && (await isLockedFor(progress.progress_id, clue.clue_id))) {
     return {
       type: "device" as const,
@@ -223,6 +223,9 @@ export async function inspectPoint(userId: bigint, sceneId: bigint, input: Inspe
       notifications: [] as string[],
     };
   }
+
+ 
+  await recordContainerOpen(progress.progress_id, clue);
 
   const notifications = await unlockByClue(progress.progress_id, scene.case_id, clue.clue_id);
   const files = await getContainerFiles(userId, progress.progress_id, scene.case_id, clue.clue_id);
@@ -287,6 +290,7 @@ export async function unlockDevice(userId: bigint, sceneId: bigint, clueId: bigi
   }
 
   await tryUnlock(progress.progress_id, clue.clue_id, clue.title, password);
+  await recordContainerOpen(progress.progress_id, clue);
 
   const notifications = await unlockByClue(progress.progress_id, scene.case_id, clue.clue_id);
   const files = await getContainerFiles(userId, progress.progress_id, scene.case_id, clue.clue_id);
@@ -303,7 +307,6 @@ export async function unlockDevice(userId: bigint, sceneId: bigint, clueId: bigi
 }
 
 
-// الروابط موقّعة (/api/files/...): بتفتح بس لهاللاعب، ولمدة محدودة
 async function getContainerFiles(userId: bigint, progressId: bigint, caseId: bigint, containerClueId: bigint) {
   const files = await prisma.evidence_items.findMany({
     where: {

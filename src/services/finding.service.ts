@@ -11,7 +11,7 @@ import {
 } from "./scene.service.js";
 import { cropImage, ocrImage, padBox, type Box } from "./ai.service.js";
 import { getCachedOcr } from "./ocr.service.js";
-import { isLockedFor } from "./lock.service.js";
+import { hasOpenedContainer, isLockedFor } from "./lock.service.js";
 import { formatTime, getFrame, loadVideoForPlayer } from "./frame.service.js";
 import { copyStoredFile, readStoredFile, saveFile, toPublicUrl } from "./storage.service.js";
 import type { SaveFindingInput } from "../validators/finding.validator.js";
@@ -94,10 +94,9 @@ export async function createFinding(f: NewFinding) {
 }
 
 
-// ملف من جهاز (DEV-) أو صفحة من ورقة/كتاب (DOC- / BOOK-)، بشرط اللاعب يقدر يشوفه
 export async function loadDeviceFileForPlayer(userId: bigint, evidenceId: bigint) {
   const file = await prisma.evidence_items.findUnique({ where: { evidence_id: evidenceId } });
-  // الحاوية (جهاز/ورقة/كتاب/كاميرا) من container_clue_id
+ 
   const container = file?.container_clue_id
     ? await prisma.clues.findUnique({
         where: { clue_id: file.container_clue_id },
@@ -120,8 +119,11 @@ export async function loadDeviceFileForPlayer(userId: bigint, evidenceId: bigint
     if (!unlocked) throw new HttpError(404, "File not found", "FILE_NOT_FOUND");
   }
 
-  // ملف جوا جهاز مقفول: ما بينفتح لحد ما اللاعب يدخل كلمة السر
   if (await isLockedFor(progress.progress_id, container.clue_id)) {
+    throw new HttpError(404, "File not found", "FILE_NOT_FOUND");
+  }
+
+  if (!(await hasOpenedContainer(progress.progress_id, container.clue_id))) {
     throw new HttpError(404, "File not found", "FILE_NOT_FOUND");
   }
 
@@ -144,7 +146,6 @@ export function cleanSelection(s: Box): Box {
   return { x, y, w, h };
 }
 
-// بيقص وبيحفظ، وبيرجع مفتاح الملف (مش رابط)
 async function cropAndStore(stored: string, box: Box) {
   const image = await readStoredFile(stored);
   const crop = await cropImage(image, box);
@@ -175,7 +176,6 @@ async function saveDeviceFile(userId: bigint, evidenceId: bigint) {
     };
   }
 
-  // نسخة خاصة بالـfinding: ملفات الأجهزة نفسها محمية ومش مفتوحة على /uploads
   const fileUrl = file.file_url ? await copyStoredFile(file.file_url, "findings") : null;
   const thumbnailUrl =
     file.thumbnail_url && file.thumbnail_url !== file.file_url
@@ -355,9 +355,6 @@ async function saveFileArea(userId: bigint, input: { evidence_id: bigint } & Box
   };
 }
 
-// ─────────────────────────────────────────────
-// اختيار سطر/فقرة من ورقة (عارض الورقة)
-// ─────────────────────────────────────────────
 const center = (b: Box) => ({ x: b.x + b.w / 2, y: b.y + b.h / 2 });
 const contains = (b: Box, p: { x: number; y: number }) =>
   p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
@@ -369,8 +366,7 @@ function intersection(a: Box, b: Box) {
   return w > 0 && h > 0 ? w * h : 0;
 }
 
-// منطقة الأدمن (text) بتنحسب إذا اللاعب غطى معظمها (60%+)،
-// بس من غير ما يختار نص الصفحة "احتياط" (المختار مش أكبر من 4 أضعافها).
+
 async function matchTextRegion(evidenceId: bigint, sel: Box) {
   const regions = await prisma.image_regions.findMany({
     where: { evidence_id: evidenceId, region_type: "text" },
@@ -395,14 +391,12 @@ async function saveTextSelection(userId: bigint, input: { evidence_id: bigint } 
     throw new HttpError(422, "You can only read text from an image or a document", "NOT_READABLE");
   }
 
-  // 1) السطور اللي جوا المربع (من قراءة الصفحة المحفوظة)
   const page = await getCachedOcr(file.file_url);
   const picked = page.lines
     .map((l) => ({ text: l.text, box: { x: l.box[0], y: l.box[1], w: l.box[2], h: l.box[3] } }))
     .filter((l) => contains(sel, center(l.box)));
   let lines = picked.map((l) => l.text);
 
-  // 2) إذا المربع على سطر الأدمن: النص الصح هو revealed_text (حتى لو القراءة غلطت بحرف)
   const match = await matchTextRegion(file.evidence_id, sel);
   if (match?.revealed_text) {
     const regionBox = { x: match.x.toNumber(), y: match.y.toNumber(), w: match.w.toNumber(), h: match.h.toNumber() };
@@ -411,7 +405,6 @@ async function saveTextSelection(userId: bigint, input: { evidence_id: bigint } 
     else lines = [...lines, match.revealed_text];
   }
 
-  // 3) ولا سطر؟ بنقرأ المربع نفسه (ممكن كلمة صغيرة فاتت قراءة الصفحة)
   if (lines.length === 0) {
     const direct = await ocrImage(await readStoredFile(file.file_url), { box: sel });
     lines = direct.lines.map((l) => l.text);
@@ -456,18 +449,12 @@ async function saveTextSelection(userId: bigint, input: { evidence_id: bigint } 
   };
 }
 
-// ─────────────────────────────────────────────
-// CCTV: لقطة من فيديو، أو منطقة منها، أو نص منها
-// مناطق الأدمن على الفيديو = image_regions الـevidence_id تبعها = الفيديو
-// (نفس المكان بكل اللقطات، فبتناسب كاميرا ثابتة وإشي ثابت زي لوحة سيارة واقفة)
-// ─────────────────────────────────────────────
 async function saveVideoFrame(userId: bigint, input: { evidence_id: bigint; time: number; box?: Box }) {
   const { file, progress, videoKey } = await loadVideoForPlayer(userId, input.evidence_id);
   const frame = await getFrame(videoKey, input.time);
   const at = formatTime(frame.time);
   const description = `Captured from "${file.title}" at ${at}`;
 
-  // اللقطة كلها
   if (!input.box) {
     const existing = await prisma.findings.findFirst({
       where: { progress_id: progress.progress_id, src_evidence_id: file.evidence_id, crop_url: frame.key, sel_x: null },
@@ -506,7 +493,7 @@ async function saveVideoFrame(userId: bigint, input: { evidence_id: bigint; time
     };
   }
 
-  // منطقة من اللقطة
+ 
   const sel = cleanSelection(input.box);
   const match = await matchRegion({ evidence_id: file.evidence_id }, sel);
   const cropKey = await cropAndStore(frame.key, sel);
@@ -548,11 +535,11 @@ async function saveFrameText(userId: bigint, input: { evidence_id: bigint; time:
   const frame = await getFrame(videoKey, input.time);
   const at = formatTime(frame.time);
 
-  // نقرأ المربع نفسه من اللقطة
+ 
   const read = await ocrImage(await readStoredFile(frame.key), { box: sel });
   let lines = read.lines.map((l) => l.text);
 
-  // المربع على منطقة نص جهزها الأدمن؟ النص الصح هو revealed_text
+
   const match = await matchTextRegion(file.evidence_id, sel);
   if (match?.revealed_text) lines = [match.revealed_text];
 
@@ -613,4 +600,4 @@ export async function saveFinding(userId: bigint, input: SaveFindingInput) {
     case "frame_text":
       return saveFrameText(userId, input);
   }
-}
+}

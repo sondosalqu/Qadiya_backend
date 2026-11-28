@@ -1,7 +1,9 @@
 import { createApp } from "./app.js";
 import { env } from "./config/env.js";
+import { fileSigningEnabled } from "./utils/signedFiles.js";
 
-const app = createApp();
+// الحماية بتشتغل لحالها لما يكون FILE_URL_SECRET بالـ.env
+const app = createApp({ protectFiles: fileSigningEnabled() });
 
 // Express 5 بيبعت غلط الـlisten للـcallback (مثلاً الـport مستعمل)، فلازم نفحصه
 app.listen(env.PORT, (err?: Error) => {
