@@ -163,14 +163,19 @@ async function saveDeviceFile(userId: bigint, evidenceId: bigint) {
       created_via: "manual",
       sel_x: null,
     },
-    select: { evidence_id: true, display_code: true, file_url: true },
+    select: {
+      evidence_id: true,
+      display_code: true,
+      
+      evidence_items_findings_evidence_id_progress_idToevidence_items: { select: { file_url: true } },
+    },
   });
   if (existing) {
     return {
       finding_id: existing.evidence_id.toString(),
       display_code: existing.display_code,
       title: file.title,
-      image_url: toPublicUrl(existing.file_url),
+      image_url: toPublicUrl(existing.evidence_items_findings_evidence_id_progress_idToevidence_items.file_url),
       already_saved: true,
       notifications: [] as string[],
     };
@@ -273,11 +278,77 @@ async function saveSceneObject(
   };
 }
 
+async function findSameSelection(opts: {
+  progressId: bigint;
+  src: { src_scene_id: bigint } | { src_evidence_id: bigint };
+  createdVia: string;
+  title: string;
+  sel: Box;
+  matchedRegionId?: bigint | null;
+}) {
+  const rows = await prisma.findings.findMany({
+    where: {
+      progress_id: opts.progressId,
+      ...opts.src,
+      created_via: opts.createdVia,
+      sel_x: { not: null },
+    },
+    select: {
+      evidence_id: true,
+      display_code: true,
+      crop_url: true,
+      ocr_text: true,
+      matched_region_id: true,
+      sel_x: true,
+      sel_y: true,
+      sel_w: true,
+      sel_h: true,
+      evidence_items_findings_evidence_id_progress_idToevidence_items: { select: { title: true } },
+    },
+  });
+
+  const same = rows.find((r) => {
+    const rowTitle = r.evidence_items_findings_evidence_id_progress_idToevidence_items.title;
+    if (opts.matchedRegionId && r.matched_region_id === opts.matchedRegionId) return true;
+    if (rowTitle !== opts.title) return false;
+    const box = {
+      x: Number(r.sel_x),
+      y: Number(r.sel_y ?? 0),
+      w: Number(r.sel_w ?? 0),
+      h: Number(r.sel_h ?? 0),
+    };
+    const overlap = intersection(opts.sel, box);
+    const union = area(opts.sel) + area(box) - overlap;
+    return union > 0 && overlap / union >= 0.8;
+  });
+  if (!same) return null;
+
+  return {
+    finding_id: same.evidence_id.toString(),
+    display_code: same.display_code,
+    title: same.evidence_items_findings_evidence_id_progress_idToevidence_items.title,
+    image_url: toPublicUrl(same.crop_url),
+    already_saved: true,
+    notifications: [] as string[],
+    ...(same.ocr_text ? { text: same.ocr_text } : {}),
+  };
+}
+
 async function saveSceneArea(userId: bigint, input: { scene_id: bigint } & Box) {
   const sel = cleanSelection(input);
   const { scene, progress } = await loadSceneForPlayer(userId, input.scene_id);
 
   const match = await matchRegion({ scene_id: scene.scene_id }, sel);
+
+  const again = await findSameSelection({
+    progressId: progress.progress_id,
+    src: { src_scene_id: scene.scene_id },
+    createdVia: "scene_selection",
+    title: "Scene selection",
+    sel,
+    matchedRegionId: match?.region_id,
+  });
+  if (again) return again;
 
   const cropKey = await cropAndStore(scene.image_url, sel);
 
@@ -321,9 +392,19 @@ async function saveFileArea(userId: bigint, input: { evidence_id: bigint } & Box
 
 
   const match = await matchRegion({ evidence_id: file.evidence_id }, sel);
+  const title = `Selection · ${file.title}`;
+
+  const again = await findSameSelection({
+    progressId: progress.progress_id,
+    src: { src_evidence_id: file.evidence_id },
+    createdVia: "manual",
+    title,
+    sel,
+    matchedRegionId: match?.region_id,
+  });
+  if (again) return again;
 
   const cropKey = await cropAndStore(file.file_url, sel);
-  const title = `Selection · ${file.title}`;
 
   const created = await createFinding({
     progressId: progress.progress_id,
@@ -414,8 +495,19 @@ async function saveTextSelection(userId: bigint, input: { evidence_id: bigint } 
   }
 
   const text = lines.join("\n");
-  const cropKey = await cropAndStore(file.file_url, sel);
-  const title = `Text · ${file.title}`; // عام: ما بيكشف إذا لقى دليل
+  const title = `Text · ${file.title}`;
+
+  const again = await findSameSelection({
+    progressId: progress.progress_id,
+    src: { src_evidence_id: file.evidence_id },
+    createdVia: "ocr",
+    title,
+    sel,
+    matchedRegionId: match?.region_id,
+  });
+  if (again) return again;
+
+  const cropKey = await cropAndStore(file.file_url, sel); 
 
   const created = await createFinding({
     progressId: progress.progress_id,
@@ -548,8 +640,19 @@ async function saveFrameText(userId: bigint, input: { evidence_id: bigint; time:
   }
 
   const text = lines.join("\n");
-  const cropKey = await cropAndStore(frame.key, sel);
   const title = `Text · frame ${at}`;
+
+  const again = await findSameSelection({
+    progressId: progress.progress_id,
+    src: { src_evidence_id: file.evidence_id },
+    createdVia: "ocr",
+    title,
+    sel,
+    matchedRegionId: match?.region_id,
+  });
+  if (again) return again;
+
+  const cropKey = await cropAndStore(frame.key, sel);
 
   const created = await createFinding({
     progressId: progress.progress_id,

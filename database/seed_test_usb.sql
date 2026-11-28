@@ -108,6 +108,14 @@ VALUES ((SELECT case_id FROM cases WHERE case_number = 'TEST-USB-01'),
         (SELECT user_id FROM users WHERE username = 'qd_test_admin'),
         'in_progress', TRUE, now());
 
+UPDATE evidence_items e
+SET container_clue_id = cl.clue_id
+FROM clues cl
+WHERE cl.case_id = e.case_id
+  AND cl.code = e.collected_location
+  AND e.origin_type = 'police'
+  AND e.container_clue_id IS NULL;
+
 COMMIT;
 
 SELECT r.region_id, r.region_type, r.x, r.y, r.w, r.h,

@@ -44,6 +44,14 @@ VALUES
  (SELECT clue_id FROM clues cl JOIN cases c USING (case_id) WHERE c.case_number = 'TEST-USB-01' AND cl.code = 'CL-TRANSFER-2210'),
  0.30);
 
+UPDATE evidence_items e
+SET container_clue_id = cl.clue_id
+FROM clues cl
+WHERE cl.case_id = e.case_id
+  AND cl.code = e.collected_location
+  AND e.origin_type = 'police'
+  AND e.container_clue_id IS NULL;
+
 COMMIT;
 
 SELECT cl.code AS clue, r.region_type,
