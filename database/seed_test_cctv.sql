@@ -52,6 +52,7 @@ SET container_clue_id = cl.clue_id
 FROM clues cl
 WHERE cl.case_id = e.case_id
   AND cl.code = e.collected_location
+  AND e.case_id = (SELECT case_id FROM cases WHERE case_number = 'TEST-USB-01')
   AND e.origin_type = 'police'
   AND e.container_clue_id IS NULL;
 

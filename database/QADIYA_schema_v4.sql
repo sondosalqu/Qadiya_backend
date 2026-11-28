@@ -1,4 +1,7 @@
 -- ====================================================================
+-- QADIYA database schema v4 (PostgreSQL / Neon)
+-- Run once on an empty database. Later changes come as migrations (v4.x).
+-- ====================================================================
 
 BEGIN;
 
