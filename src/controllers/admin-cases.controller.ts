@@ -33,7 +33,7 @@ export async function deleteCase(req: Request, res: Response) {
 // ---------- media ----------
 export async function listMedia(req: Request, res: Response) {
   const { caseId } = caseIdParamSchema.parse(req.params);
-  res.json({ slots: await mediaService.listSlots(caseId) });
+  res.json({ slots: (await mediaService.listSlots(caseId)).map(mediaService.forAdmin) });
 }
 
 export async function uploadMediaBulk(req: Request, res: Response) {
@@ -43,7 +43,7 @@ export async function uploadMediaBulk(req: Request, res: Response) {
 
 export async function uploadMedia(req: Request, res: Response) {
   const { caseId, target, id } = mediaSlotParamsSchema.parse(req.params);
-  res.json(await mediaService.uploadOne(caseId, target, id, req.file!));
+  res.json(mediaService.forAdmin(await mediaService.uploadOne(caseId, target, id, req.file!)));
 }
 
 export async function deleteMedia(req: Request, res: Response) {
