@@ -28,7 +28,7 @@ import {
 // TODO stage 5: one storage scheme, then toPublicUrl alone.
 // Signed (utils/signedFiles.ts): every caller passes a link of an item the visibility filters
 // above already let through for this player, so a signed link is never sent for a locked item.
-function fileUrl(stored: string | null | undefined): string | null {
+export function fileUrl(stored: string | null | undefined): string | null {
   if (!stored) return null;
   const link = stored.startsWith(MEDIA_PREFIX) ? `${env.PUBLIC_BASE_URL.replace(/\/+$/, "")}${stored}` : toPublicUrl(stored);
   return signFileLink(link);
