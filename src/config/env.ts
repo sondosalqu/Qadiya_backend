@@ -21,6 +21,9 @@ const EnvSchema = z.object({
   // مفتاح توقيع روابط الملفات الحساسة (src/utils/signedFiles.ts). فاضي = التوقيع مش مفعّل.
   // لازم يكون مفتاح عشوائي طويل ومختلف عن JWT_SECRET:  node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
   FILE_URL_SECRET: z.preprocess((v) => (v === "" ? undefined : v), z.string().optional()),
+  GEMINI_API_KEY: z.preprocess((v) => (v === "" ? undefined : v), z.string().optional()),
+  GEMINI_MODEL: z.string().default("gemini-3.5-flash-lite"),
+  GEMINI_TTS_MODEL: z.string().default("gemini-3.1-flash-tts-preview"),
 }).superRefine((e, ctx) => {
   const s = e.FILE_URL_SECRET;
   if (s === undefined) return;

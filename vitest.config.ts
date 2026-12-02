@@ -5,7 +5,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     projects: [
-      { test: { name: "unit", include: ["tests/importer/**/*.test.ts"] } },
+      { test: { name: "unit", include: ["tests/importer/**/*.test.ts", "tests/unit/**/*.test.ts"] } },
       { test: { name: "api", include: ["tests/api/**/*.test.ts"], setupFiles: ["tests/api/test-database.ts"] } },
     ],
   },
