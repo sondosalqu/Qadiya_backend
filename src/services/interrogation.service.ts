@@ -1,9 +1,13 @@
 import { prisma } from "../lib/prisma.js";
+import type { Prisma } from "../generated/prisma/client.js";
 import { HttpError } from "../utils/HttpError.js";
 import { requirePlayerProgress, visiblePersons, visibleStatements, type PlayerScope } from "./player-access.service.js";
 import { toPublicUrl } from "./storage.service.js";
 import { generateJson } from "./gemini.service.js";
+import { voiceForPerson } from "./interview-voice.service.js";
 import {
+  MOODS,
+  type Mood,
   buildInterviewPrompt,
   parseInterviewReply,
   replySchema,
@@ -15,6 +19,81 @@ import {
 const HISTORY_LIMIT = 16;
 
 type Sender = PromptMessage["sender_type"];
+type Db = Prisma.TransactionClient;
+
+const busySessions = new Set<string>();
+const moodMemory = new Map<string, Mood>();
+const columnCache = new Map<string, Promise<boolean>>();
+
+function hasColumn(table: string, column: string) {
+  const key = `${table}.${column}`;
+  let job = columnCache.get(key);
+  if (!job) {
+    job = prisma
+      .$queryRaw<{ ok: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = ${table} AND column_name = ${column}
+        ) AS ok`
+      .then((r) => !!r[0]?.ok)
+      .catch(() => false);
+    columnCache.set(key, job);
+  }
+  return job;
+}
+
+async function withSessionTurn<T>(sessionId: bigint, work: () => Promise<T>): Promise<T> {
+  const key = sessionId.toString();
+  if (busySessions.has(key)) {
+    throw new HttpError(409, "Wait for the answer before asking again", "INTERVIEW_BUSY");
+  }
+  busySessions.add(key);
+  try {
+    return await work();
+  } finally {
+    busySessions.delete(key);
+  }
+}
+
+async function lockSessionTurn(tx: Db, sessionId: bigint, seen: Date | null) {
+  const rows = await tx.$queryRaw<{ last_message_at: Date | null }[]>`
+    SELECT last_message_at FROM interview_sessions WHERE session_id = ${sessionId} FOR UPDATE`;
+  const now = rows[0]?.last_message_at ?? null;
+  if ((now?.getTime() ?? null) !== (seen?.getTime() ?? null)) {
+    throw new HttpError(409, "The interview changed. Try again.", "INTERVIEW_CHANGED");
+  }
+}
+
+async function saveMood(tx: Db, messageId: bigint, mood: Mood) {
+  moodMemory.set(messageId.toString(), mood);
+  if (await hasColumn("interview_messages", "mood")) {
+    await tx.$executeRaw`UPDATE interview_messages SET mood = ${mood} WHERE message_id = ${messageId}`;
+  }
+}
+
+async function moodsFor(messageIds: bigint[]) {
+  const out = new Map<string, Mood>();
+  if (messageIds.length && (await hasColumn("interview_messages", "mood"))) {
+    const rows = await prisma.$queryRaw<{ id: bigint; mood: string | null }[]>`
+      SELECT message_id AS id, to_jsonb(m) ->> 'mood' AS mood
+      FROM interview_messages m WHERE message_id = ANY(${messageIds})`;
+    for (const r of rows) {
+      if (r.mood && (MOODS as readonly string[]).includes(r.mood)) out.set(r.id.toString(), r.mood as Mood);
+    }
+  }
+  for (const id of messageIds) {
+    const k = id.toString();
+    if (!out.has(k) && moodMemory.has(k)) out.set(k, moodMemory.get(k)!);
+  }
+  return out;
+}
+
+async function personAppearance(personId: bigint) {
+  const rows = await prisma.$queryRaw<{ appearance: unknown }[]>`
+    SELECT to_jsonb(p) -> 'appearance' AS appearance FROM persons p WHERE person_id = ${personId}`;
+  const a = rows[0]?.appearance;
+  return a && typeof a === "object" && !Array.isArray(a) ? (a as Record<string, unknown>) : null;
+}
 
 async function loadPerson(scope: PlayerScope, personId: bigint) {
   const person = await prisma.persons.findFirst({
@@ -28,7 +107,7 @@ async function loadPerson(scope: PlayerScope, personId: bigint) {
 async function loadSession(progressId: bigint, personId: bigint) {
   return prisma.interview_sessions.findUnique({
     where: { progress_id_person_id: { progress_id: progressId, person_id: personId } },
-    select: { session_id: true, started_at: true },
+    select: { session_id: true, started_at: true, last_message_at: true },
   });
 }
 
@@ -47,9 +126,15 @@ async function revealedFor(progressId: bigint, knowledgeIds: bigint[]) {
   return new Set(rows.map((r) => r.knowledge_id));
 }
 
-async function spend(progressId: bigint, action: "start_interview" | "confront", key: string, description: string) {
+async function spend(
+  db: Db,
+  progressId: bigint,
+  action: "start_interview" | "confront",
+  key: string,
+  description: string,
+) {
   try {
-    const rows = await prisma.$queryRaw<{ points_after: number }[]>`
+    const rows = await db.$queryRaw<{ points_after: number }[]>`
       SELECT qd_spend_points(${progressId}, ${action}, ${key}, ${description.slice(0, 255)})::int AS points_after`;
     return rows[0].points_after;
   } catch (err) {
@@ -80,14 +165,17 @@ async function requirePoints(progressId: bigint, cost: number, key: string) {
   }
 }
 
-function messageDto(m: {
-  message_id: bigint;
-  sender_type: string;
-  message_type: string;
-  message_text: string;
-  confront_finding_id: bigint | null;
-  created_at: Date;
-}) {
+function messageDto(
+  m: {
+    message_id: bigint;
+    sender_type: string;
+    message_type: string;
+    message_text: string;
+    confront_finding_id: bigint | null;
+    created_at: Date;
+  },
+  mood: Mood | null = null,
+) {
   return {
     message_id: m.message_id.toString(),
     sender_type: m.sender_type as Sender,
@@ -95,6 +183,7 @@ function messageDto(m: {
     message_text: m.message_text,
     confront_finding_id: m.confront_finding_id?.toString() ?? null,
     created_at: m.created_at.toISOString(),
+    mood: m.sender_type === "person" ? mood : null,
   };
 }
 
@@ -233,15 +322,24 @@ export async function getInterview(userId: bigint, caseId: bigint, personId: big
     }),
   ]);
 
+  const [moods, appearance, voice] = await Promise.all([
+    moodsFor(messages.filter((m) => m.sender_type === "person").map((m) => m.message_id)),
+    personAppearance(person.person_id),
+    voiceForPerson(person.person_id),
+  ]);
+
   return {
     person: {
       person_id: person.person_id.toString(),
       full_name: person.full_name,
       photo_url: toPublicUrl(person.photo_url),
       status_label: person.status_label,
+      appearance,
+      voice_name: voice.voice,
+      voice_gender: voice.gender,
     },
     started: !!session,
-    messages: messages.map(messageDto),
+    messages: messages.map((m) => messageDto(m, moods.get(m.message_id.toString()) ?? null)),
     revealed: revealed.map((r) => ({ knowledge_id: r.knowledge_id.toString(), fact_text: r.character_knowledge.fact_text })),
     evidence: findings.map((f) => {
       const item = f.evidence_items_findings_evidence_id_progress_idToevidence_items;
@@ -259,80 +357,96 @@ export async function startInterview(userId: bigint, caseId: bigint, personId: b
   const scope = await requirePlayerProgress(userId, caseId);
   const person = await loadPerson(scope, personId);
 
-  const existing = await loadSession(scope.progressId, person.person_id);
-  const pointsRemaining = await spend(
-    scope.progressId,
-    "start_interview",
-    `start_interview:${person.person_id}`,
-    `Interview with ${person.full_name}`,
-  );
-
-  const session =
-    existing ??
-    (await prisma.interview_sessions.upsert({
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.interview_sessions.findUnique({
       where: { progress_id_person_id: { progress_id: scope.progressId, person_id: person.person_id } },
-      create: { progress_id: scope.progressId, person_id: person.person_id },
-      update: {},
-      select: { session_id: true, started_at: true },
-    }));
+      select: { session_id: true },
+    });
+    const pointsRemaining = await spend(
+      tx,
+      scope.progressId,
+      "start_interview",
+      `start_interview:${person.person_id}`,
+      `Interview with ${person.full_name}`,
+    );
+    const session =
+      existing ??
+      (await tx.interview_sessions.upsert({
+        where: { progress_id_person_id: { progress_id: scope.progressId, person_id: person.person_id } },
+        create: { progress_id: scope.progressId, person_id: person.person_id },
+        update: {},
+        select: { session_id: true },
+      }));
+    return {
+      session_id: session.session_id.toString(),
+      already_started: !!existing,
+      points_remaining: pointsRemaining,
+    };
+  });
+}
 
-  return {
-    session_id: session.session_id.toString(),
-    already_started: !!existing,
-    points_remaining: pointsRemaining,
-  };
+function knownFact(f: { disclosure: Disclosure; is_truthful: boolean }) {
+  return f.is_truthful && f.disclosure !== "never";
 }
 
 export async function ask(userId: bigint, caseId: bigint, personId: bigint, text: string) {
   const scope = await requirePlayerProgress(userId, caseId);
   const person = await loadPerson(scope, personId);
   const session = await requireSession(scope.progressId, person.person_id);
-  const ctx = await promptContext(scope, person, session.session_id);
 
-  const out = await askGemini({
-    caseTitle: ctx.caseTitle,
-    person: promptPerson(person),
-    statements: ctx.statements,
-    facts: ctx.facts,
-    revealed: ctx.revealed,
-    history: ctx.history,
-    question: text,
-  });
-
-  const freeIds = new Set(
-    ctx.facts.filter((f) => f.disclosure === "free" && f.is_truthful).map((f) => f.knowledge_id),
-  );
-  const newlyRevealed = out.usedKnowledgeIds.filter((id) => freeIds.has(id) && !ctx.revealed.has(id));
-
-  const saved = await prisma.$transaction(async (tx) => {
-    const question = await tx.interview_messages.create({
-      data: { session_id: session.session_id, sender_type: "investigator", message_text: text },
+  return withSessionTurn(session.session_id, async () => {
+    const ctx = await promptContext(scope, person, session.session_id);
+    const out = await askGemini({
+      caseTitle: ctx.caseTitle,
+      person: promptPerson(person),
+      statements: ctx.statements,
+      facts: ctx.facts,
+      revealed: ctx.revealed,
+      history: ctx.history,
+      question: text,
     });
-    const reply = await tx.interview_messages.create({
-      data: { session_id: session.session_id, sender_type: "person", message_text: out.reply },
-    });
-    if (newlyRevealed.length) {
-      await tx.progress_revealed_facts.createMany({
-        data: newlyRevealed.map((id) => ({ progress_id: scope.progressId, knowledge_id: id, message_id: reply.message_id })),
-        skipDuplicates: true,
+
+    const freeIds = new Set(
+      ctx.facts.filter((f) => f.disclosure === "free" && knownFact(f)).map((f) => f.knowledge_id),
+    );
+    const newlyRevealed = out.usedKnowledgeIds.filter((id) => freeIds.has(id) && !ctx.revealed.has(id));
+
+    const saved = await prisma.$transaction(async (tx) => {
+      await lockSessionTurn(tx, session.session_id, session.last_message_at);
+      const question = await tx.interview_messages.create({
+        data: { session_id: session.session_id, sender_type: "investigator", message_text: text },
       });
-    }
-    await tx.interview_sessions.update({
-      where: { session_id: session.session_id },
-      data: { last_message_at: reply.created_at },
+      const reply = await tx.interview_messages.create({
+        data: { session_id: session.session_id, sender_type: "person", message_text: out.reply },
+      });
+      await saveMood(tx, reply.message_id, out.mood);
+      if (newlyRevealed.length) {
+        await tx.progress_revealed_facts.createMany({
+          data: newlyRevealed.map((id) => ({
+            progress_id: scope.progressId,
+            knowledge_id: id,
+            message_id: reply.message_id,
+          })),
+          skipDuplicates: true,
+        });
+      }
+      await tx.interview_sessions.update({
+        where: { session_id: session.session_id },
+        data: { last_message_at: reply.created_at },
+      });
+      return { question, reply };
     });
-    return { question, reply };
-  });
 
-  return {
-    messages: [messageDto(saved.question), messageDto(saved.reply)],
-    reply: out.reply,
-    mood: out.mood,
-    revealed: ctx.facts
-      .filter((f) => newlyRevealed.includes(f.knowledge_id))
-      .map((f) => ({ knowledge_id: f.knowledge_id.toString(), fact_text: f.fact_text })),
-    notifications: [] as string[],
-  };
+    return {
+      messages: [messageDto(saved.question), messageDto(saved.reply, out.mood)],
+      reply: out.reply,
+      mood: out.mood,
+      revealed: ctx.facts
+        .filter((f) => newlyRevealed.includes(f.knowledge_id))
+        .map((f) => ({ knowledge_id: f.knowledge_id.toString(), fact_text: f.fact_text })),
+      notifications: [] as string[],
+    };
+  });
 }
 
 export async function confront(userId: bigint, caseId: bigint, personId: bigint, findingId: bigint, text: string) {
@@ -346,7 +460,6 @@ export async function confront(userId: bigint, caseId: bigint, personId: bigint,
       evidence_id: true,
       display_code: true,
       clue_id: true,
-      src_evidence_id: true,
       evidence_items_findings_evidence_id_progress_idToevidence_items: { select: { title: true, description: true } },
     },
   });
@@ -357,117 +470,110 @@ export async function confront(userId: bigint, caseId: bigint, personId: bigint,
   const payKey = `confront:${person.person_id}:${finding.evidence_id}`;
   await requirePoints(scope.progressId, caseRow?.cost_confront ?? 0, payKey);
 
-  const ctx = await promptContext(scope, person, session.session_id);
+  return withSessionTurn(session.session_id, async () => {
+    const ctx = await promptContext(scope, person, session.session_id);
 
-  const clueIds = new Set<bigint>();
-  if (finding.clue_id) clueIds.add(finding.clue_id);
-  if (finding.src_evidence_id) {
-    const fileClues = await prisma.clues.findMany({
-      where: { case_id: caseId, evidence_id: finding.src_evidence_id },
-      select: { clue_id: true },
+    const matchedFacts = finding.clue_id
+      ? ctx.facts.filter(
+          (f) => f.disclosure === "on_confront" && knownFact(f) && f.reveal_clue_id === finding.clue_id,
+        )
+      : [];
+    const newlyRevealed = matchedFacts.map((f) => f.knowledge_id).filter((id) => !ctx.revealed.has(id));
+    const unlockRules = finding.clue_id
+      ? await prisma.unlock_rules.findMany({
+          where: {
+            case_id: caseId,
+            trigger_type: "confront",
+            trigger_person_id: person.person_id,
+            trigger_clue_id: finding.clue_id,
+          },
+          select: { rule_id: true, notify_message: true },
+        })
+      : [];
+
+    const confrontation: PromptConfrontation = {
+      evidence_title: evidence.title,
+      evidence_description: evidence.description,
+      newly_revealed: newlyRevealed,
+    };
+
+    const out = await askGemini({
+      caseTitle: ctx.caseTitle,
+      person: promptPerson(person),
+      statements: ctx.statements,
+      facts: ctx.facts,
+      revealed: new Set([...ctx.revealed, ...newlyRevealed]),
+      history: ctx.history,
+      question: text,
+      confrontation,
     });
-    fileClues.forEach((c) => clueIds.add(c.clue_id));
-  }
 
-  const matchedFacts = ctx.facts.filter(
-    (f) => f.disclosure === "on_confront" && f.reveal_clue_id !== null && clueIds.has(f.reveal_clue_id),
-  );
-  const newlyRevealed = matchedFacts.map((f) => f.knowledge_id).filter((id) => !ctx.revealed.has(id));
-  const unlockRules = clueIds.size
-    ? await prisma.unlock_rules.findMany({
-        where: {
-          case_id: caseId,
-          trigger_type: "confront",
-          trigger_person_id: person.person_id,
-          trigger_clue_id: { in: [...clueIds] },
+    const freeIds = new Set(
+      ctx.facts.filter((f) => f.disclosure === "free" && knownFact(f)).map((f) => f.knowledge_id),
+    );
+    const freeUsed = out.usedKnowledgeIds.filter((id) => freeIds.has(id) && !ctx.revealed.has(id));
+    const toReveal = [...new Set([...newlyRevealed, ...freeUsed])];
+
+    const saved = await prisma.$transaction(async (tx) => {
+      await lockSessionTurn(tx, session.session_id, session.last_message_at);
+      const pointsRemaining = await spend(
+        tx,
+        scope.progressId,
+        "confront",
+        payKey,
+        `Confronted ${person.full_name} with ${finding.display_code}`,
+      );
+      const question = await tx.interview_messages.create({
+        data: {
+          session_id: session.session_id,
+          sender_type: "investigator",
+          message_type: "confrontation",
+          message_text: text || `Presented ${finding.display_code}: ${evidence.title}`,
+          confront_finding_id: finding.evidence_id,
         },
-        select: { rule_id: true, notify_message: true },
-      })
-    : [];
-
-  const revealedNow = new Set([...ctx.revealed, ...newlyRevealed]);
-  const confrontation: PromptConfrontation = {
-    evidence_title: evidence.title,
-    evidence_description: evidence.description,
-    newly_revealed: newlyRevealed,
-  };
-
-  const out = await askGemini({
-    caseTitle: ctx.caseTitle,
-    person: promptPerson(person),
-    statements: ctx.statements,
-    facts: ctx.facts,
-    revealed: revealedNow,
-    history: ctx.history,
-    question: text,
-    confrontation,
-  });
-
-  const pointsRemaining = await spend(
-    scope.progressId,
-    "confront",
-    payKey,
-    `Confronted ${person.full_name} with ${finding.display_code}`,
-  );
-
-  const freeIds = new Set(
-    ctx.facts.filter((f) => f.disclosure === "free" && f.is_truthful).map((f) => f.knowledge_id),
-  );
-  const freeUsed = out.usedKnowledgeIds.filter((id) => freeIds.has(id) && !ctx.revealed.has(id));
-  const toReveal = [...new Set([...newlyRevealed, ...freeUsed])];
-
-  const saved = await prisma.$transaction(async (tx) => {
-    const question = await tx.interview_messages.create({
-      data: {
-        session_id: session.session_id,
-        sender_type: "investigator",
-        message_type: "confrontation",
-        message_text: text || `Presented ${finding.display_code}: ${evidence.title}`,
-        confront_finding_id: finding.evidence_id,
-      },
-    });
-    const reply = await tx.interview_messages.create({
-      data: { session_id: session.session_id, sender_type: "person", message_text: out.reply },
-    });
-    if (toReveal.length) {
-      await tx.progress_revealed_facts.createMany({
-        data: toReveal.map((id) => ({ progress_id: scope.progressId, knowledge_id: id, message_id: reply.message_id })),
-        skipDuplicates: true,
       });
-    }
-    let fired: typeof unlockRules = [];
-    if (unlockRules.length) {
-      const already = await tx.progress_unlocks.findMany({
-        where: { progress_id: scope.progressId, rule_id: { in: unlockRules.map((r) => r.rule_id) } },
-        select: { rule_id: true },
+      const reply = await tx.interview_messages.create({
+        data: { session_id: session.session_id, sender_type: "person", message_text: out.reply },
       });
-      const done = new Set(already.map((a) => a.rule_id));
-      fired = unlockRules.filter((r) => !done.has(r.rule_id));
-      if (fired.length) {
-        await tx.progress_unlocks.createMany({
-          data: fired.map((r) => ({ progress_id: scope.progressId, rule_id: r.rule_id })),
+      await saveMood(tx, reply.message_id, out.mood);
+      if (toReveal.length) {
+        await tx.progress_revealed_facts.createMany({
+          data: toReveal.map((id) => ({ progress_id: scope.progressId, knowledge_id: id, message_id: reply.message_id })),
           skipDuplicates: true,
         });
       }
-    }
-    await tx.interview_sessions.update({
-      where: { session_id: session.session_id },
-      data: { last_message_at: reply.created_at },
+      let fired: typeof unlockRules = [];
+      if (unlockRules.length) {
+        const already = await tx.progress_unlocks.findMany({
+          where: { progress_id: scope.progressId, rule_id: { in: unlockRules.map((r) => r.rule_id) } },
+          select: { rule_id: true },
+        });
+        const done = new Set(already.map((a) => a.rule_id));
+        fired = unlockRules.filter((r) => !done.has(r.rule_id));
+        if (fired.length) {
+          await tx.progress_unlocks.createMany({
+            data: fired.map((r) => ({ progress_id: scope.progressId, rule_id: r.rule_id })),
+            skipDuplicates: true,
+          });
+        }
+      }
+      await tx.interview_sessions.update({
+        where: { session_id: session.session_id },
+        data: { last_message_at: reply.created_at },
+      });
+      return { question, reply, fired, pointsRemaining };
     });
-    return { question, reply, fired };
-  });
 
-  return {
-    messages: [messageDto(saved.question), messageDto(saved.reply)],
-    reply: out.reply,
-    mood: out.mood,
-    matched: matchedFacts.length > 0 || unlockRules.length > 0,
-    revealed: ctx.facts
-      .filter((f) => toReveal.includes(f.knowledge_id))
-      .map((f) => ({ knowledge_id: f.knowledge_id.toString(), fact_text: f.fact_text })),
-    points_remaining: pointsRemaining,
-    notifications: saved.fired.map((r) => r.notify_message).filter((m): m is string => !!m),
-  };
+    const revealedNow = ctx.facts.filter((f) => toReveal.includes(f.knowledge_id));
+    return {
+      messages: [messageDto(saved.question), messageDto(saved.reply, out.mood)],
+      reply: out.reply,
+      mood: out.mood,
+      revealed: revealedNow.map((f) => ({ knowledge_id: f.knowledge_id.toString(), fact_text: f.fact_text })),
+      points_remaining: saved.pointsRemaining,
+      notifications: saved.fired.map((r) => r.notify_message).filter((m): m is string => !!m),
+    };
+  });
 }
 
 export async function personMessageForVoice(userId: bigint, messageId: bigint) {
@@ -477,8 +583,13 @@ export async function personMessageForVoice(userId: bigint, messageId: bigint) {
       sender_type: "person",
       interview_sessions: { case_progress: { user_id: userId } },
     },
-    select: { message_text: true, interview_sessions: { select: { persons: { select: { full_name: true } } } } },
+    select: { message_text: true, interview_sessions: { select: { person_id: true } } },
   });
   if (!m) throw new HttpError(404, "Message not found", "MESSAGE_NOT_FOUND");
-  return { text: m.message_text.slice(0, 600), personName: m.interview_sessions.persons.full_name };
+  const moods = await moodsFor([messageId]);
+  return {
+    text: m.message_text.slice(0, 600),
+    personId: m.interview_sessions.person_id,
+    mood: moods.get(messageId.toString()) ?? "calm",
+  };
 }

@@ -26,7 +26,3 @@ export const confrontBodySchema = z.object({
 });
 
 export const voiceParamsSchema = z.object({ messageId: id("Message id") });
-export const voiceBodySchema = z.object({
-  gender: z.enum(["male", "female"]).default("male"),
-  mood: z.enum(["calm", "nervous", "angry", "defensive", "sad", "confessing"]).default("calm"),
-});

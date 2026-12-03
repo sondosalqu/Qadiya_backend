@@ -26,4 +26,5 @@ caseInterviewRouter.post("/:personId/confront", requireAuth, askLimiter, intervi
 
 export const interviewRouter = Router();
 
+interviewRouter.get("/voices", requireAuth, interview.voices);
 interviewRouter.post("/messages/:messageId/voice", requireAuth, voiceLimiter, interview.voice);

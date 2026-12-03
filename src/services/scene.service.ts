@@ -1,4 +1,5 @@
 import { prisma } from "../lib/prisma.js";
+import type { Prisma } from "../generated/prisma/client.js";
 import { HttpError } from "../utils/HttpError.js";
 import { toPublicUrl } from "./storage.service.js";
 import { signedFileUrl } from "./file-access.service.js";
@@ -140,14 +141,19 @@ export async function matchRegion(where: { scene_id: bigint } | { evidence_id: b
 }
 
 
-export async function unlockByClue(progressId: bigint, caseId: bigint, clueId: bigint) {
-  const rules = await prisma.unlock_rules.findMany({
+export async function unlockByClue(
+  progressId: bigint,
+  caseId: bigint,
+  clueId: bigint,
+  db: Prisma.TransactionClient = prisma,
+) {
+  const rules = await db.unlock_rules.findMany({
     where: { case_id: caseId, trigger_type: "clue_found", trigger_clue_id: clueId },
     select: { rule_id: true, notify_message: true },
   });
   if (rules.length === 0) return [];
 
-  const already = await prisma.progress_unlocks.findMany({
+  const already = await db.progress_unlocks.findMany({
     where: { progress_id: progressId, rule_id: { in: rules.map((r) => r.rule_id) } },
     select: { rule_id: true },
   });
@@ -155,7 +161,7 @@ export async function unlockByClue(progressId: bigint, caseId: bigint, clueId: b
   const fresh = rules.filter((r) => !done.has(r.rule_id.toString()));
   if (fresh.length === 0) return [];
 
-  await prisma.progress_unlocks.createMany({
+  await db.progress_unlocks.createMany({
     data: fresh.map((rule) => ({ progress_id: progressId, rule_id: rule.rule_id })),
     skipDuplicates: true,
   });

@@ -4,7 +4,6 @@ import {
   caseParamsSchema,
   confrontBodySchema,
   personParamsSchema,
-  voiceBodySchema,
   voiceParamsSchema,
 } from "../validators/interview.validator.js";
 import * as interrogation from "../services/interrogation.service.js";
@@ -39,7 +38,11 @@ export async function confront(req: Request, res: Response) {
 
 export async function voice(req: Request, res: Response) {
   const { messageId } = voiceParamsSchema.parse(req.params);
-  const { gender, mood } = voiceBodySchema.parse(req.body ?? {});
   const msg = await interrogation.personMessageForVoice(res.locals.user.id, messageId);
-  res.status(200).json(await voiceService.speak({ text: msg.text, gender, mood, seed: msg.personName }));
+  const { voice: voiceName } = await voiceService.voiceForPerson(msg.personId);
+  res.status(200).json(await voiceService.speak({ text: msg.text, voice: voiceName, mood: msg.mood }));
+}
+
+export function voices(_req: Request, res: Response) {
+  res.status(200).json({ voices: voiceService.GEMINI_VOICES });
 }

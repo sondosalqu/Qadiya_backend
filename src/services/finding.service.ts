@@ -50,7 +50,7 @@ type SavedResult = {
   text?: string;
 };
 
-// انرمت من createFinding لما نلاقي إنه نفس الإشي انحفظ بطلب تاني بنفس اللحظة
+
 class DuplicateFinding extends Error {
   constructor(readonly existing: SavedResult) {
     super("Finding already saved");
@@ -107,6 +107,8 @@ export async function createFinding(f: NewFinding) {
       },
     });
 
+    const notifications = f.clueId ? await unlockByClue(f.progressId, f.caseId, f.clueId, tx) : [];
+
     await tx.progress_activity.create({
       data: {
         progress_id: f.progressId,
@@ -118,8 +120,26 @@ export async function createFinding(f: NewFinding) {
       },
     });
 
-    return { evidenceId: evidence.evidence_id, displayCode };
+    return { evidenceId: evidence.evidence_id, displayCode, notifications };
   });
+}
+
+async function heal<T extends { finding_id: string; notifications: string[] }>(saved: T): Promise<T> {
+  const row = await prisma.findings.findFirst({
+    where: { evidence_id: BigInt(saved.finding_id) },
+    select: {
+      clue_id: true,
+      progress_id: true,
+      evidence_items_findings_evidence_id_progress_idToevidence_items: { select: { case_id: true } },
+    },
+  });
+  if (!row?.clue_id) return saved;
+  const notifications = await unlockByClue(
+    row.progress_id,
+    row.evidence_items_findings_evidence_id_progress_idToevidence_items.case_id,
+    row.clue_id,
+  );
+  return { ...saved, notifications };
 }
 
 async function createUnlessSaved(f: NewFinding, tempFiles: (string | null | undefined)[]) {
@@ -222,7 +242,7 @@ async function saveDeviceFile(userId: bigint, evidenceId: bigint) {
     };
   };
   const before = await findExisting();
-  if (before) return before;
+  if (before) return heal(before);
 
   const fileUrl = file.file_url ? await copyStoredFile(file.file_url, "findings") : null;
   const thumbnailUrl =
@@ -248,7 +268,7 @@ async function saveDeviceFile(userId: bigint, evidenceId: bigint) {
 
     [fileUrl !== file.file_url ? fileUrl : null, thumbnailUrl !== file.thumbnail_url ? thumbnailUrl : null],
   );
-  if (!created) return existing!;
+  if (!created) return heal(existing!);
 
   return {
     finding_id: created.evidenceId.toString(),
@@ -294,7 +314,7 @@ async function saveSceneObject(
     };
   };
   const before = await findExisting();
-  if (before) return before;
+  if (before) return heal(before);
 
   const cropKey = await cropAndStore(
     scene.image_url,
@@ -319,11 +339,9 @@ async function saveSceneObject(
     },
     [cropKey],
   );
-  if (!created) return existing!;
+  if (!created) return heal(existing!);
 
-  const notifications = region.clue_id
-    ? await unlockByClue(progress.progress_id, scene.case_id, region.clue_id)
-    : [];
+  const notifications = created.notifications;
 
   return {
     finding_id: created.evidenceId.toString(),
@@ -410,7 +428,7 @@ async function saveSceneArea(userId: bigint, input: { scene_id: bigint } & Box) 
       db,
     );
   const again = await same();
-  if (again) return again;
+  if (again) return heal(again);
 
   const cropKey = await cropAndStore(scene.image_url, sel);
 
@@ -433,11 +451,9 @@ async function saveSceneArea(userId: bigint, input: { scene_id: bigint } & Box) 
     },
     [cropKey],
   );
-  if (!created) return existing!;
+  if (!created) return heal(existing!);
 
-  const notifications = match?.clue_id
-    ? await unlockByClue(progress.progress_id, scene.case_id, match.clue_id)
-    : [];
+  const notifications = created.notifications;
 
   return {
     finding_id: created.evidenceId.toString(),
@@ -474,7 +490,7 @@ async function saveFileArea(userId: bigint, input: { evidence_id: bigint } & Box
       db,
     );
   const again = await same();
-  if (again) return again;
+  if (again) return heal(again);
 
   const cropKey = await cropAndStore(file.file_url, sel);
 
@@ -497,11 +513,9 @@ async function saveFileArea(userId: bigint, input: { evidence_id: bigint } & Box
     },
     [cropKey],
   );
-  if (!created) return existing!;
+  if (!created) return heal(existing!);
 
-  const notifications = match?.clue_id
-    ? await unlockByClue(progress.progress_id, file.case_id, match.clue_id)
-    : [];
+  const notifications = created.notifications;
 
   return {
     finding_id: created.evidenceId.toString(),
@@ -587,7 +601,7 @@ async function saveTextSelection(userId: bigint, input: { evidence_id: bigint } 
       db,
     );
   const again = await same();
-  if (again) return again;
+  if (again) return heal(again);
 
   const cropKey = await cropAndStore(file.file_url, sel); 
 
@@ -611,11 +625,9 @@ async function saveTextSelection(userId: bigint, input: { evidence_id: bigint } 
     },
     [cropKey],
   );
-  if (!created) return existing!;
+  if (!created) return heal(existing!);
 
-  const notifications = match?.clue_id
-    ? await unlockByClue(progress.progress_id, file.case_id, match.clue_id)
-    : [];
+  const notifications = created.notifications;
 
   return {
     finding_id: created.evidenceId.toString(),
@@ -694,9 +706,7 @@ async function saveVideoFrame(userId: bigint, input: { evidence_id: bigint; time
     clueId: match?.clue_id ?? undefined,
   });
 
-  const notifications = match?.clue_id
-    ? await unlockByClue(progress.progress_id, file.case_id, match.clue_id)
-    : [];
+  const notifications = created.notifications;
 
   return {
     finding_id: created.evidenceId.toString(),
@@ -742,7 +752,7 @@ async function saveFrameText(userId: bigint, input: { evidence_id: bigint; time:
       db,
     );
   const again = await same();
-  if (again) return again;
+  if (again) return heal(again);
 
   const cropKey = await cropAndStore(frame.key, sel);
 
@@ -766,11 +776,9 @@ async function saveFrameText(userId: bigint, input: { evidence_id: bigint; time:
     },
     [cropKey],
   );
-  if (!created) return existing!;
+  if (!created) return heal(existing!);
 
-  const notifications = match?.clue_id
-    ? await unlockByClue(progress.progress_id, file.case_id, match.clue_id)
-    : [];
+  const notifications = created.notifications;
 
   return {
     finding_id: created.evidenceId.toString(),
