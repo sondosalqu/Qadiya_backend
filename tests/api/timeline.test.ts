@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import request from "supertest";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
+import { publishFixtures, purgeTestCases } from "./fixtures.js";
 import { signToken } from "../../src/utils/jwt.js";
 import { createFinding } from "../../src/services/finding.service.js";
 
@@ -42,7 +43,7 @@ beforeAll(async () => {
   }
   for (const k of ["case", "other"])
     ids[k] = (await prisma.cases.create({
-      data: { case_number: `TEST-TL-${k}-${RUN}`, title: "Timeline", case_type: "theft", created_by: need("admin"), publish_status: "published" },
+      data: { case_number: `TEST-TL-${k}-${RUN}`, title: "Timeline", case_type: "theft", created_by: need("admin"), publish_status: "draft" },
       select: { case_id: true },
     })).case_id;
   const c = need("case");
@@ -77,6 +78,7 @@ beforeAll(async () => {
   ids.oHidden = (await prisma.police_observations.create({ data: { case_id: c, description: `Mud ${HID}`, is_hidden_initially: true }, select: { observation_id: true } })).observation_id;
   ids.rule = (await prisma.unlock_rules.create({ data: { case_id: c, trigger_type: "clue_found", trigger_clue_id: need("devClue"), unlock_report_id: need("rHidden") }, select: { rule_id: true } })).rule_id;
 
+  await publishFixtures(need("case"), need("other"));   // filled as a draft, then published (v4.9)
   for (const who of ["a", "b"]) expect((await request(app).post(`/api/cases/${c}/open`).set(auth(who))).status).toBe(200);
   expect((await request(app).post(`/api/cases/${need("other")}/open`).set(auth("a"))).status).toBe(200);
 
@@ -88,7 +90,7 @@ beforeAll(async () => {
 }, 180_000);
 
 afterAll(async () => {
-  await prisma.cases.deleteMany({ where: { case_number: { in: [`TEST-TL-case-${RUN}`, `TEST-TL-other-${RUN}`] } } });
+  await purgeTestCases({ numbers: [`TEST-TL-case-${RUN}`, `TEST-TL-other-${RUN}`] });
   await prisma.users.deleteMany({ where: { username: { startsWith: `tl_${RUN.toLowerCase()}_` } } });
 }, 60_000);
 

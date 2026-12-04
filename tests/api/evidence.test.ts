@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import request from "supertest";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
+import { publishFixtures, purgeTestCases } from "./fixtures.js";
 import { signToken } from "../../src/utils/jwt.js";
 import { createFinding } from "../../src/services/finding.service.js";
 
@@ -37,9 +38,9 @@ beforeAll(async () => {
     })).user_id;
     tok[k] = signToken({ sub: String(ids[k]), role });
   }
-  for (const [k, pub] of [["case", true], ["draft", false]] as const)
+  for (const k of ["case", "draft"])   // "case" is published once filled
     ids[k] = (await prisma.cases.create({
-      data: { case_number: `TEST-EV-${k}-${RUN}`, title: "Evidence", case_type: "theft", created_by: need("admin"), publish_status: pub ? "published" : "draft" },
+      data: { case_number: `TEST-EV-${k}-${RUN}`, title: "Evidence", case_type: "theft", created_by: need("admin"), publish_status: "draft" },
       select: { case_id: true },
     })).case_id;
   const c = need("case");
@@ -64,6 +65,7 @@ beforeAll(async () => {
   })).rule_id;
   ids.clue = (await prisma.clues.create({ data: { case_id: c, code: "CL-01", title: "Answer clue" }, select: { clue_id: true } })).clue_id;
 
+  await publishFixtures(need("case"));   // filled as a draft, then published (v4.9)
   for (const who of ["a", "b"]) expect((await request(app).post(`/api/cases/${c}/open`).set(auth(who))).status).toBe(200);
 
   // a finding of A (with a clue: the answer must never be sent) and one of B
@@ -74,7 +76,7 @@ beforeAll(async () => {
 }, 180_000);
 
 afterAll(async () => {
-  await prisma.cases.deleteMany({ where: { case_number: { startsWith: "TEST-EV-" , endsWith: `-${RUN}` } } });
+  await purgeTestCases({ prefix: "TEST-EV-", suffix: `-${RUN}` });
   await prisma.users.deleteMany({ where: { username: { startsWith: `ev_${RUN.toLowerCase()}_` } } });
 }, 60_000);
 

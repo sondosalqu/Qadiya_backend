@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import request from "supertest";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
+import { publishFixtures, purgeTestCases } from "./fixtures.js";
 import { signToken } from "../../src/utils/jwt.js";
 import { createFinding } from "../../src/services/finding.service.js";
 
@@ -43,7 +44,7 @@ beforeAll(async () => {
   }
   for (const k of ["case", "other"])
     ids[k] = (await prisma.cases.create({
-      data: { case_number: `TEST-BD-${k}-${RUN}`, title: "Board", case_type: "theft", created_by: need("admin"), publish_status: "published" },
+      data: { case_number: `TEST-BD-${k}-${RUN}`, title: "Board", case_type: "theft", created_by: need("admin"), publish_status: "draft" },
       select: { case_id: true },
     })).case_id;
   const c = need("case");
@@ -79,6 +80,7 @@ beforeAll(async () => {
   ids.oHidden = (await prisma.police_observations.create({ data: { case_id: c, description: `Mud ${HID}`, is_hidden_initially: true }, select: { observation_id: true } })).observation_id;
   ids.rule = (await prisma.unlock_rules.create({ data: { case_id: c, trigger_type: "clue_found", trigger_clue_id: need("devClue"), unlock_person_id: need("ph") }, select: { rule_id: true } })).rule_id;
 
+  await publishFixtures(need("case"), need("other"));   // filled as a draft, then published (v4.9)
   for (const who of ["a", "b"]) expect((await request(app).post(`/api/cases/${c}/open`).set(auth(who))).status).toBe(200);
   expect((await request(app).post(`/api/cases/${need("other")}/open`).set(auth("a"))).status).toBe(200);
 
@@ -95,7 +97,7 @@ beforeAll(async () => {
 }, 180_000);
 
 afterAll(async () => {
-  await prisma.cases.deleteMany({ where: { case_number: { in: [`TEST-BD-case-${RUN}`, `TEST-BD-other-${RUN}`] } } });
+  await purgeTestCases({ numbers: [`TEST-BD-case-${RUN}`, `TEST-BD-other-${RUN}`] });
   await prisma.users.deleteMany({ where: { username: { startsWith: `bd_${RUN.toLowerCase()}_` } } });
 }, 60_000);
 
@@ -173,8 +175,11 @@ describe("nodes", () => {
   });
 
   it("titles are read from the record each time (nothing is copied)", T, async () => {
-    await prisma.police_reports.update({ where: { report_id: need("r1") }, data: { title: "First patrol (corrected)" } });
-    expect((await board("a")).nodes.find((n: any) => n.node_id === node.report).title).toBe("First patrol (corrected)");
+    // a published case does not change any more (v4.9): the player's own timeline event does
+    await prisma.timeline_events.update({ where: { event_id: need("tA") }, data: { title: "A event (corrected)" } });
+    expect((await board("a")).nodes.find((n: any) => n.node_id === node.event).title).toBe("A event (corrected)");
+    await prisma.timeline_events.update({ where: { event_id: need("tA") }, data: { title: "A event" } });
+    expect((await board("a")).nodes.find((n: any) => n.node_id === node.report).title).toBe("First patrol");
   });
 
   it("moves a node; refuses a place off the board", T, async () => {

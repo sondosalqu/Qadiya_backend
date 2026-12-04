@@ -6,7 +6,8 @@ import { extractionSchema, importReadyExtractionSchema, type Extraction } from "
 import { dayOf, toIso } from "../importer/util/dates.js";
 import type { Prisma } from "../generated/prisma/client.js";
 import { mediaUrlsOf } from "./case-media.service.js";
-import { removeUrls } from "./storage.service.js";
+import { withDraftCase } from "./draft-guard.service.js";
+import { removeUnreferenced } from "./file-refs.service.js";
 
 /* =====================================================================
    استيراد قضية من ملف Word (للأدمن)
@@ -476,10 +477,11 @@ async function publishWarnings(caseId: bigint): Promise<PublishWarning[]> {
 
 // ---------- delete (draft بس) ----------
 export async function deleteDraft(caseId: bigint) {
-  const found = await prisma.cases.findUnique({ where: { case_id: caseId }, select: { publish_status: true } });
-  if (!found) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
-  if (found.publish_status !== "draft") throw new HttpError(409, "A published case cannot be deleted", "NOT_A_DRAFT");
-  const files = await mediaUrlsOf(caseId);
-  await prisma.cases.delete({ where: { case_id: caseId } });
-  await removeUrls(files);                              // صورها وفيديوهاتها كمان
+  // under the case lock: a publish at the same moment either waits (and finds nothing) or wins (and this is 409)
+  const files = await withDraftCase(caseId, async (tx) => {
+    const urls = await mediaUrlsOf(caseId, tx);
+    await tx.cases.delete({ where: { case_id: caseId } });
+    return urls;
+  }, "The case");
+  await removeUnreferenced(files);                      // صورها وفيديوهاتها، إلا اللي لسا إلها استعمال
 }
