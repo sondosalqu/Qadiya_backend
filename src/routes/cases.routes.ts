@@ -5,6 +5,7 @@ import * as caseFileController from "../controllers/case-file.controller.js";
 import * as notebookController from "../controllers/notebook.controller.js";
 import * as timelineController from "../controllers/timeline.controller.js";
 import * as boardController from "../controllers/board.controller.js";
+import * as pointsController from "../controllers/points.controller.js";
 
 export const casesRouter = Router();
 
@@ -45,3 +46,6 @@ casesRouter.patch("/:caseId/board/nodes/:nodeId", requireAuth, boardController.m
 casesRouter.delete("/:caseId/board/nodes/:nodeId", requireAuth, boardController.removeNode);
 casesRouter.post("/:caseId/board/connections", requireAuth, boardController.addConnection);
 casesRouter.delete("/:caseId/board/connections/:connectionId", requireAuth, boardController.removeConnection);
+
+// the player's Investigation Points: balance, costs, last entries of the ledger
+casesRouter.get("/:caseId/points", requireAuth, pointsController.getPoints);

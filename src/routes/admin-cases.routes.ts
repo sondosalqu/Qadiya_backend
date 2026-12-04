@@ -2,6 +2,7 @@ import { Router } from "express";
 import { requireAuth, requireRole } from "../middleware/auth.js";
 import { uploadDocx, uploadMediaFile, uploadMediaFiles } from "../middleware/upload.js";
 import * as adminCasesController from "../controllers/admin-cases.controller.js";
+import * as gameRules from "../controllers/game-rules.controller.js";
 
 export const adminCasesRouter = Router();
 
@@ -17,6 +18,13 @@ adminCasesRouter.get("/:caseId/media", adminCasesController.listMedia);
 adminCasesRouter.post("/:caseId/media/bulk", uploadMediaFiles, adminCasesController.uploadMediaBulk);
 adminCasesRouter.put("/:caseId/media/:target/:id", uploadMediaFile, adminCasesController.uploadMedia);
 adminCasesRouter.delete("/:caseId/media/:target/:id", adminCasesController.deleteMedia);
+
+// Game Rules: Investigation Points and unlock rules (changes on a draft only: withDraftCase)
+adminCasesRouter.get("/:caseId/game-rules", gameRules.getGameRules);
+adminCasesRouter.put("/:caseId/points", gameRules.updatePoints);
+adminCasesRouter.post("/:caseId/unlock-rules", gameRules.createRule);
+adminCasesRouter.put("/:caseId/unlock-rules/:ruleId", gameRules.updateRule);
+adminCasesRouter.delete("/:caseId/unlock-rules/:ruleId", gameRules.deleteRule);
 
 adminCasesRouter.post("/:caseId/publish", adminCasesController.publishCase);
 adminCasesRouter.delete("/:caseId", adminCasesController.deleteCase);
