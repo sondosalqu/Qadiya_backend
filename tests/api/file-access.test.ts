@@ -150,12 +150,37 @@ describe("signed link helper", () => {
     expect(verifyFileSignature("a.png", String(exp), sig, now)).toBe(true);
     expect(verifyFileSignature("b.png", String(exp), sig, now)).toBe(false);                   // another file
     expect(verifyFileSignature("a.png", String(exp + 1), sig, now)).toBe(false);               // exp changed
-    expect(verifyFileSignature("a.png", String(exp), sig.slice(0, -1) + (sig.endsWith("A") ? "B" : "A"), now)).toBe(false);
+    const flip = (c: string) => (c === "A" ? "B" : "A");
+    for (const i of [0, 21, 41])                                                               // a meaningful character changed
+      expect(verifyFileSignature("a.png", String(exp), sig.slice(0, i) + flip(sig[i]) + sig.slice(i + 1), now), `char ${i}`).toBe(false);
     expect(verifyFileSignature("a.png", String(exp), sig, now + (FILE_LINK_TTL_SECONDS + 1) * 1000)).toBe(false); // expired
     expect(verifyFileSignature("a.png", [String(exp)], sig, now)).toBe(false);                 // ?exp=..&exp=..
     expect(verifyFileSignature("a.png", undefined, undefined, now)).toBe(false);
     const far = Math.floor(now / 1000) + 365 * 86400;                                          // made-up far future
     expect(verifyFileSignature("a.png", String(far), sig, now)).toBe(false);
+  });
+
+  it("every signature the API makes is accepted; only its 3 non-canonical spellings (unused bits of the last character) are refused", () => {
+    const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const seen = new Map<string, { key: string; exp: number; sig: string; now: number }>();
+    const base = Date.now();
+    for (let i = 0; i < 5000 && seen.size < 16; i++) {                       // the canonical last character has 16 possible values
+      const now = base + i * 1000, key = `f/${i}.png`;
+      const { exp, sig } = signFileKey(key, now);
+      seen.set(sig.at(-1)!, { key, exp, sig, now });
+    }
+    expect(seen.size).toBe(16);
+    for (const { key, exp, sig, now } of seen.values()) {
+      expect(verifyFileSignature(key, String(exp), sig, now), sig).toBe(true);
+      const at = B64.indexOf(sig.at(-1)!);
+      expect(at % 4, sig).toBe(0);
+      for (const d of [1, 2, 3])                                             // same decoded bytes, other spelling
+        expect(verifyFileSignature(key, String(exp), sig.slice(0, -1) + B64[at + d], now), `${sig} +${d}`).toBe(false);
+    }
+    // a whole link as the API sends it, read back as the middleware reads it
+    const link = signFileLink("/media/Find/X.PNG")!;
+    const q = new URL(link, "http://x").searchParams;
+    expect(verifyFileSignature(normalizeFileKey("Find/X.PNG")!, q.get("exp"), q.get("sig"))).toBe(true);
   });
 
   it("signs only our own links", () => {
