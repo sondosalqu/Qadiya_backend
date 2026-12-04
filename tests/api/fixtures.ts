@@ -68,6 +68,8 @@ export async function purgeTestCases(sel: CaseSelector): Promise<number> {
   if (numbers ? numbers.some((n) => !n.startsWith("TEST-")) : !prefix?.startsWith("TEST-"))
     throw new Error("purgeTestCases: only TEST- cases");
   return prisma.$transaction(async (tx) => {
+    // the players' interview record (sessions, messages, revealed facts, findings) goes with the case by cascade;
+    // v4.10.2 checks the links between them at COMMIT, so nothing is deleted ahead of the case here
     await tx.$executeRawUnsafe("SET LOCAL ROLE qadiya_test_cleanup");
     return numbers
       ? tx.$executeRaw`DELETE FROM cases WHERE case_number = ANY(${numbers}::text[]) AND case_number LIKE 'TEST-%'`

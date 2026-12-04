@@ -345,7 +345,7 @@ model findings {
   case_progress                                                       case_progress         @relation(fields: [progress_id], references: [progress_id], onDelete: Cascade, onUpdate: NoAction)
   lab_comparisons_findings_src_comparison_idTolab_comparisons         lab_comparisons?      @relation("findings_src_comparison_idTolab_comparisons", fields: [src_comparison_id], references: [comparison_id], onUpdate: NoAction)
   evidence_items_findings_src_evidence_idToevidence_items             evidence_items?       @relation("findings_src_evidence_idToevidence_items", fields: [src_evidence_id], references: [evidence_id], onUpdate: NoAction)
-  interview_messages_findings_src_message_idTointerview_messages      interview_messages?   @relation("findings_src_message_idTointerview_messages", fields: [src_message_id], references: [message_id], onUpdate: NoAction)
+  interview_messages_findings_src_message_idTointerview_messages      interview_messages?   @relation("findings_src_message_idTointerview_messages", fields: [src_message_id], references: [message_id], onDelete: NoAction, onUpdate: NoAction) // v4.10.2: DEFERRABLE INITIALLY DEFERRED (checked at COMMIT) is set only by database/QADIYA_migration_v4.10.2.sql; Prisma cannot express it
   social_posts                                                        social_posts?         @relation(fields: [src_post_id], references: [post_id], onUpdate: NoAction)
   crime_scenes                                                        crime_scenes?         @relation(fields: [src_scene_id], references: [scene_id], onUpdate: NoAction)
   interview_messages_interview_messages_confront_finding_idTofindings interview_messages[]  @relation("interview_messages_confront_finding_idTofindings")
@@ -398,7 +398,7 @@ model interview_messages {
   confront_finding_id                                       BigInt?
   created_at                                                DateTime                  @default(now()) @db.Timestamptz(6)
   findings_findings_src_message_idTointerview_messages      findings[]                @relation("findings_src_message_idTointerview_messages")
-  findings_interview_messages_confront_finding_idTofindings findings?                 @relation("interview_messages_confront_finding_idTofindings", fields: [confront_finding_id], references: [evidence_id], onUpdate: NoAction, map: "fk_msg_confront_finding")
+  findings_interview_messages_confront_finding_idTofindings findings?                 @relation("interview_messages_confront_finding_idTofindings", fields: [confront_finding_id], references: [evidence_id], onDelete: NoAction, onUpdate: NoAction, map: "fk_msg_confront_finding") // v4.10.2: DEFERRABLE INITIALLY DEFERRED (checked at COMMIT) is set only by database/QADIYA_migration_v4.10.2.sql; Prisma cannot express it
   interview_sessions                                        interview_sessions        @relation(fields: [session_id], references: [session_id], onDelete: Cascade, onUpdate: NoAction)
   progress_revealed_facts                                   progress_revealed_facts[]
   timeline_events                                           timeline_events[]
@@ -616,7 +616,7 @@ model progress_revealed_facts {
   message_id          BigInt?
   revealed_at         DateTime            @default(now()) @db.Timestamptz(6)
   character_knowledge character_knowledge @relation(fields: [knowledge_id], references: [knowledge_id], onDelete: Cascade, onUpdate: NoAction)
-  interview_messages  interview_messages? @relation(fields: [message_id], references: [message_id], onUpdate: NoAction)
+  interview_messages  interview_messages? @relation(fields: [message_id], references: [message_id], onDelete: NoAction, onUpdate: NoAction) // v4.10.2: DEFERRABLE INITIALLY DEFERRED (checked at COMMIT) is set only by database/QADIYA_migration_v4.10.2.sql; Prisma cannot express it
   case_progress       case_progress       @relation(fields: [progress_id], references: [progress_id], onDelete: Cascade, onUpdate: NoAction)
 
   @@id([progress_id, knowledge_id])

@@ -1,5 +1,7 @@
 import { prisma } from "../lib/prisma.js";
 import type { Prisma } from "../generated/prisma/client.js";
+
+type Db = Prisma.TransactionClient | typeof prisma;
 import { hasOpenedContainer } from "./lock.service.js";
 import {
   visibleConnections, visibleEvidence, visibleObservations, visiblePersons, visiblePosts, visibleReports,
@@ -59,8 +61,8 @@ export interface PlayerNotification {
 type Row = { rule_id: bigint; unlocked_at: Date; seen: boolean; target: { kind: NotificationKind; id: bigint }; message: string | null };
 
 /** every unlock of this player, with its target */
-async function unlockRows(s: PlayerScope): Promise<Row[]> {
-  const rows = await prisma.progress_unlocks.findMany({
+async function unlockRows(s: PlayerScope, db: Db): Promise<Row[]> {
+  const rows = await db.progress_unlocks.findMany({
     where: { progress_id: s.progressId, unlock_rules: { case_id: s.caseId } },
     orderBy: [{ unlocked_at: "asc" }, { rule_id: "asc" }],
     select: {
@@ -81,45 +83,45 @@ async function unlockRows(s: PlayerScope): Promise<Row[]> {
 }
 
 /** the visible ones among these items, with the name the player sees (same rules as the Case File) */
-async function visibleNames(s: PlayerScope, ids: Record<NotificationKind, bigint[]>): Promise<Map<string, string>> {
+async function visibleNames(s: PlayerScope, ids: Record<NotificationKind, bigint[]>, db: Db): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   const put = (kind: NotificationKind, id: bigint, name: string) => out.set(`${kind}:${id}`, name);
   const shown = (kind: NotificationKind) => ids[kind].length > 0;
 
   if (shown("person"))
-    for (const p of await prisma.persons.findMany({ where: { AND: [visiblePersons(s), { person_id: { in: ids.person } }] }, select: { person_id: true, full_name: true } }))
+    for (const p of await db.persons.findMany({ where: { AND: [visiblePersons(s), { person_id: { in: ids.person } }] }, select: { person_id: true, full_name: true } }))
       put("person", p.person_id, p.full_name);
   if (shown("statement"))
-    for (const x of await prisma.statements.findMany({
+    for (const x of await db.statements.findMany({
       where: { AND: [visibleStatements(s), { statement_id: { in: ids.statement } }, { persons: visiblePersons(s) }] },
       select: { statement_id: true, title: true, persons: { select: { full_name: true } } } }))
       put("statement", x.statement_id, x.title ?? `Statement of ${x.persons.full_name}`);
   if (shown("report"))
-    for (const x of await prisma.police_reports.findMany({ where: { AND: [visibleReports(s), { report_id: { in: ids.report } }] }, select: { report_id: true, title: true } }))
+    for (const x of await db.police_reports.findMany({ where: { AND: [visibleReports(s), { report_id: { in: ids.report } }] }, select: { report_id: true, title: true } }))
       put("report", x.report_id, x.title);
   if (shown("observation"))
-    for (const x of await prisma.police_observations.findMany({ where: { AND: [visibleObservations(s), { observation_id: { in: ids.observation } }] }, select: { observation_id: true, description: true } }))
+    for (const x of await db.police_observations.findMany({ where: { AND: [visibleObservations(s), { observation_id: { in: ids.observation } }] }, select: { observation_id: true, description: true } }))
       put("observation", x.observation_id, x.description.length > 60 ? `${x.description.slice(0, 57)}…` : x.description);
   if (shown("post"))
-    for (const x of await prisma.social_posts.findMany({
+    for (const x of await db.social_posts.findMany({
       where: { AND: [visiblePosts(s), { post_id: { in: ids.post } }, { persons: visiblePersons(s) }] },
       select: { post_id: true, persons: { select: { full_name: true } } } }))
       put("post", x.post_id, `Post by ${x.persons.full_name}`);
   if (shown("connection"))
-    for (const x of await prisma.person_connections.findMany({
+    for (const x of await db.person_connections.findMany({
       where: { AND: [visibleConnections(s), { connection_id: { in: ids.connection } },
         { persons_person_connections_person_a_idTopersons: visiblePersons(s) }, { persons_person_connections_person_b_idTopersons: visiblePersons(s) }] },
       select: { connection_id: true, relation_label: true,
         persons_person_connections_person_a_idTopersons: { select: { full_name: true } }, persons_person_connections_person_b_idTopersons: { select: { full_name: true } } } }))
       put("connection", x.connection_id, `${x.persons_person_connections_person_a_idTopersons.full_name} — ${x.persons_person_connections_person_b_idTopersons.full_name}: ${x.relation_label}`);
   if (shown("scene"))
-    for (const x of await prisma.crime_scenes.findMany({
+    for (const x of await db.crime_scenes.findMany({
       where: { case_id: s.caseId, scene_id: { in: ids.scene },
         OR: [{ is_hidden_initially: false }, { unlock_rules: { some: { case_id: s.caseId, progress_unlocks: { some: { progress_id: s.progressId } } } } }] },
       select: { scene_id: true, title: true } }))
       put("scene", x.scene_id, x.title);
   if (shown("evidence")) {
-    const ev = await prisma.evidence_items.findMany({
+    const ev = await db.evidence_items.findMany({
       where: { AND: [visibleEvidence(s), { evidence_id: { in: ids.evidence } }] },
       select: { evidence_id: true, code: true, title: true, container_clue_id: true },
     });
@@ -138,11 +140,11 @@ async function visibleNames(s: PlayerScope, ids: Record<NotificationKind, bigint
 }
 
 /** every notification this player may see now (all of them: the count is over all, the list is cut later) */
-async function eligible(s: PlayerScope): Promise<{ list: PlayerNotification[]; rules: Map<string, bigint[]> }> {
-  const rows = await unlockRows(s);
+async function eligible(s: PlayerScope, db: Db = prisma): Promise<{ list: PlayerNotification[]; rules: Map<string, bigint[]> }> {
+  const rows = await unlockRows(s, db);
   const ids = Object.fromEntries(NOTIFICATION_KINDS.map((k) => [k, [] as bigint[]])) as Record<NotificationKind, bigint[]>;
   for (const r of rows) if (!ids[r.target.kind].includes(r.target.id)) ids[r.target.kind].push(r.target.id);
-  const names = await visibleNames(s, ids);
+  const names = await visibleNames(s, ids, db);
 
   const byTarget = new Map<string, Row[]>();
   for (const r of rows) {
@@ -187,4 +189,18 @@ export async function markSeen(s: PlayerScope, ids: string[]) {
   }
   const after = await eligible(s);
   return { marked, unseen_count: after.list.filter((n) => !n.seen).length };
+}
+
+/** What a response may say right now about the unlocks it just wrote (finding saved, scene object
+    found, confront): the message of each item that these rules revealed FOR THE FIRST TIME and that this
+    player can already see, with exactly the rules of listNotifications. An item that stays hidden (a file
+    in a container not opened yet, a statement of a hidden person) says nothing now: it appears later in
+    GET /notifications. Run it with the transaction that wrote the unlocks, so it sees them. */
+export async function messagesForUnlocks(s: PlayerScope, ruleIds: bigint[], db: Db = prisma): Promise<string[]> {
+  if (!ruleIds.length) return [];
+  const fired = new Set(ruleIds.map(String));
+  const { list, rules } = await eligible(s, db);
+  return list
+    .filter((n) => (rules.get(n.id) ?? []).every((r) => fired.has(String(r))))   // new now, not an item seen before
+    .map((n) => n.message);
 }

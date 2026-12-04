@@ -3,7 +3,6 @@ import { HttpError } from "../utils/HttpError.js";
 
 export type Box = { x: number; y: number; w: number; h: number };
 
-// إعدادات التحسين (نفس أسماء الحقول بالـPython)
 export type EnhanceOps = {
   brightness: number;
   contrast: number;
@@ -24,8 +23,6 @@ export function padBox(b: Box, ratio = 0.25): Box {
   return { x, y, w: right - x, h: bottom - y };
 }
 
-// كل طلبات خدمة الـPython بتمرق من هون: بتبعت الصورة + الحقول، وبترجع الرد (بعد فحص الأخطاء)
-// fileField: اسم خانة الملف بالـPython ("image" للصور، "video" للفيديو)
 async function postToAiService(
   path: string,
   file: Buffer,
@@ -51,7 +48,6 @@ async function postToAiService(
   if (!res.ok) {
     const body = await res.json().catch(() => null);
     const detail = typeof body?.detail === "string" ? body.detail : `status ${res.status}`;
-    // 400 من الـPython = مشكلة بالصورة نفسها (مثلاً كبيرة على التكبير)، مش عطل بالخدمة
     if (res.status === 400) throw new HttpError(422, detail, "IMAGE_PROCESSING_FAILED");
     throw new HttpError(502, `Image service error: ${detail}`, "AI_SERVICE_ERROR");
   }
@@ -59,7 +55,6 @@ async function postToAiService(
   return res;
 }
 
-// للقص والتحسين: الرد صورة PNG
 async function callAiService(path: string, image: Buffer, fields: Record<string, string>, timeoutMs = 15000) {
   const res = await postToAiService(path, image, fields, timeoutMs);
   return { png: Buffer.from(await res.arrayBuffer()), headers: res.headers };
@@ -79,13 +74,12 @@ export async function cropImage(image: Buffer, box: Box) {
   };
 }
 
-// ── OCR ──
 export type OcrLang = "auto" | "en" | "ar";
 
 export type OcrLine = {
   text: string;
   confidence: number;
-  box: [number, number, number, number]; // x, y, w, h كنسبة من الصورة اللي انقرت
+  box: [number, number, number, number];
 };
 
 export type OcrResult = {
@@ -97,7 +91,6 @@ export type OcrResult = {
   found_text: boolean;
 };
 
-// قراءة النص (الصورة كلها، أو مربع منها). الرد JSON.
 export async function ocrImage(image: Buffer, options: { lang?: OcrLang; box?: Box } = {}) {
   const fields: Record<string, string> = { lang: options.lang ?? "auto" };
   if (options.box) {
@@ -106,24 +99,21 @@ export async function ocrImage(image: Buffer, options: { lang?: OcrLang; box?: B
     fields.w = String(options.box.w);
     fields.h = String(options.box.h);
   }
-  // 60 ثانية: أول مرة بعد تشغيل الخدمة ممكن النماذج لسا عم تتحمّل
-  const res = await postToAiService("/api/image/ocr", image, fields, 60000);
+  const res = await postToAiService("/api/image/ocr", image, fields, options.box ? 60000 : 180000);
   return (await res.json()) as OcrResult;
 }
 
-// ── CCTV: لقطة (فريم) من فيديو ──
 export type VideoFrame = {
   png: Buffer;
   width: number;
   height: number;
-  index: number; // رقم الفريم بالفيديو
-  time: number; // الوقت الحقيقي للفريم بالثواني (بعد التقريب لأقرب فريم)
+  index: number;
+  time: number;
   fps: number;
-  frames: number; // عدد فريمات الفيديو كله
+  frames: number;
 };
 
 export async function extractFrame(video: Buffer, time: number): Promise<VideoFrame> {
-  // 60 ثانية: فك فيديو طويل بياخد وقت
   const res = await postToAiService("/api/video/frame", video, { time: String(time) }, 60000, "video");
   const h = res.headers;
   return {
@@ -150,7 +140,7 @@ export async function enhanceImage(image: Buffer, ops: EnhanceOps) {
       clahe: String(ops.clahe),
       upscale: String(ops.upscale),
     },
-    30000, // الـdenoise على صورة كبيرة بياخد وقت
+    30000,
   );
   return {
     png,
