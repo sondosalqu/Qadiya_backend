@@ -396,6 +396,7 @@ model interview_messages {
   message_type                                              String                    @default("normal") @db.VarChar(15)
   message_text                                              String
   confront_finding_id                                       BigInt?
+  mood                                                      String?                   @db.VarChar(12) // v4.11: CHECK NULL or calm|nervous|angry|defensive|sad|confessing (a person's reply)
   created_at                                                DateTime                  @default(now()) @db.Timestamptz(6)
   findings_findings_src_message_idTointerview_messages      findings[]                @relation("findings_src_message_idTointerview_messages")
   findings_interview_messages_confront_finding_idTofindings findings?                 @relation("interview_messages_confront_finding_idTofindings", fields: [confront_finding_id], references: [evidence_id], onDelete: NoAction, onUpdate: NoAction, map: "fk_msg_confront_finding") // v4.10.2: DEFERRABLE INITIALLY DEFERRED (checked at COMMIT) is set only by database/QADIYA_migration_v4.10.2.sql; Prisma cannot express it
@@ -525,6 +526,8 @@ model persons {
   is_hidden_initially                                                   Boolean                  @default(false)
   display_order                                                         Int                      @default(0)
   code                                                                  String?                  @db.VarChar(20)
+  voice_name                                                            String?                  @db.VarChar(30) // v4.11: a Gemini voice name; NULL = the default voice
+  appearance                                                            Json?                    // v4.11: the 3D look (Character3D); CHECK: NULL or a JSON object
   board_nodes                                                           board_nodes[]
   cases_cases_victim_person_idTopersons                                 cases[]                  @relation("cases_victim_person_idTopersons")
   character_knowledge                                                   character_knowledge[]
