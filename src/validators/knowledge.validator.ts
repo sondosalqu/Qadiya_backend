@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { GEMINI_VOICES } from "../services/interview-voice.service.js";
 
 const id = (label: string) => z.string().regex(/^[0-9]{1,18}$/, `${label} must be a number`).transform((v) => BigInt(v));
 const text = (max: number) => z.string().trim().max(max).nullish().transform((v) => (v ? v : null));
@@ -18,11 +19,39 @@ const factSchema = z.object({
   .refine((f) => f.disclosure === "on_confront" || f.reveal_clue_id === null,
     { message: "Only an on_confront fact has a reveal clue", path: ["reveal_clue_id"] });
 
-// PUT /api/admin/persons/:personId/knowledge — the whole sheet: facts not listed are deleted
-export const knowledgeBodySchema = z.object({
-  personality_prompt: text(4000),
-  speaking_style: text(1000),
-  facts: z.array(factSchema).max(50),
+// v4.11: the interview voice is one of Mayar's Gemini voices, by its exact name (never guessed from the name or role)
+export const VOICE_NAMES = GEMINI_VOICES.map((v) => v.name);
+const voiceSchema = z.string().refine((v) => VOICE_NAMES.includes(v), { message: "Pick one of the interview voices (GET /api/interviews/voices)" });
+
+// v4.11: the 3D look, exactly the keys of Mayar's CharacterAppearance (Character3D); every key optional,
+// a missing key = the neutral default. Never guessed from the name (no hijab, beard or voice by name).
+const HEX = /^#[0-9a-fA-F]{6}$/;
+const color = z.string().regex(HEX, "A colour is #RRGGBB").transform((v) => v.toUpperCase());
+export const appearanceSchema = z.object({
+  skin_tone: color.optional(),
+  hair_style: z.enum(["short", "long", "bald"]).optional(),
+  hair_color: color.optional(),
+  facial_hair: z.enum(["none", "beard", "mustache"]).optional(),
+  headwear: z.enum(["none", "hijab"]).optional(),
+  headwear_color: color.optional(),
+  glasses: z.boolean().optional(),
+  shirt_color: color.optional(),
 }).strict();
+export type Appearance = z.infer<typeof appearanceSchema>;
+
+// PUT /api/admin/persons/:personId/knowledge — a field left out stays as it is:
+//   facts            when sent, the whole list: facts not listed are deleted
+//   voice_name       a voice name, or null = the default voice
+//   appearance       the whole look (replaces the old one), or null / {} = no look (neutral figure)
+// so the voice or the look alone can be saved without touching the facts or the personality
+export const knowledgeBodySchema = z.object({
+  personality_prompt: text(4000).optional(),
+  speaking_style: text(1000).optional(),
+  facts: z.array(factSchema).max(50).optional(),
+  voice_name: voiceSchema.nullable().optional(),
+  appearance: appearanceSchema.nullable().optional()
+    .transform((a) => (a === undefined ? undefined : a === null || Object.keys(a).length === 0 ? null : a)),
+}).strict()
+  .refine((b) => Object.values(b).some((v) => v !== undefined), { message: "Nothing to save" });
 
 export type KnowledgeInput = z.infer<typeof knowledgeBodySchema>;
