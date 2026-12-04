@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync, readdirSync, existsSync } from "node:fs";
 import path from "node:path";
 import request from "supertest";
 
@@ -11,10 +11,18 @@ import request from "supertest";
 
    The guard is mounted with createApp({ protectFiles: true }); the default app is unchanged. */
 
+// The crop of a selection is made by the AI service (Mayar's Python service), which the tests do not run:
+// here it returns fixed bytes. Everything else (dedupe, locks, files, database) is the real code.
+vi.mock("../../src/services/ai.service.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/services/ai.service.js")>()),
+  cropImage: vi.fn(async () => ({ png: Buffer.from("crop bytes"), width: 10, height: 10 })),
+}));
+
 // signing on for this file only, before the app (and config/env.ts) is loaded
 process.env.FILE_URL_SECRET = randomBytes(48).toString("base64url");
 const { createApp } = await import("../../src/app.js");
 const { prisma } = await import("../../src/lib/prisma.js");
+const { publishFixtures, purgeTestCases } = await import("./fixtures.js");
 const { signToken } = await import("../../src/utils/jwt.js");
 const { uploadDir } = await import("../../src/services/storage.service.js");
 const { clearFileAccessCache } = await import("../../src/middleware/protectedFiles.js");
@@ -28,6 +36,8 @@ const RUN = Math.random().toString(36).slice(2, 8).toUpperCase();
 const T = { timeout: 90_000 };
 
 const ids: Record<string, bigint> = {};
+const dev: Record<string, bigint> = {};
+const copied: string[] = [];                      // files the API copied for findings (removed at the end)        // the "files inside a device" fixtures (created with the case: it is published once filled)
 const tok: Record<string, string> = {};
 const files: Record<string, string> = {};        // name → key (file name inside the uploads folder)
 const need = (k: string) => {
@@ -36,6 +46,9 @@ const need = (k: string) => {
   return v;
 };
 const auth = (who: string) => ({ Authorization: `Bearer ${tok[who]}` });
+const progressOf = async (who: string) => (await prisma.case_progress.findUniqueOrThrow({
+  where: { case_id_user_id: { case_id: need("case"), user_id: need(who) } }, select: { progress_id: true },
+})).progress_id;
 const newFile = (name: string) => {
   const key = `${randomUUID()}.png`;
   writeFileSync(path.join(uploadDir, key), Buffer.from(`file ${name} ${RUN}`));
@@ -62,7 +75,7 @@ beforeAll(async () => {
 
   ids.case = (await prisma.cases.create({
     data: { case_number: `TEST-FA-${RUN}`, title: "File access", case_type: "murder", created_by: need("admin"),
-            publish_status: "published", cover_image_url: `/media/${newFile("cover")}` },
+            publish_status: "draft", cover_image_url: `/media/${newFile("cover")}` },
     select: { case_id: true },
   })).case_id;
   const c = need("case");
@@ -89,6 +102,23 @@ beforeAll(async () => {
   ids.rule = (await prisma.unlock_rules.create({
     data: { case_id: c, trigger_type: "clue_found", trigger_clue_id: need("devClue"), unlock_post_id: need("post") }, select: { rule_id: true },
   })).rule_id;
+  // files inside a device (used by the last describe)
+  dev.scene = (await prisma.crime_scenes.create({ data: { case_id: c, title: "Room", image_url: "/media/room.jpg" }, select: { scene_id: true } })).scene_id;
+  // an open USB (left) and a locked laptop (right) on the scene
+  dev.usb = (await prisma.evidence_items.create({ data: { case_id: c, origin_type: "police", media_type: "digital", code: "E-20", title: "USB stick" }, select: { evidence_id: true } })).evidence_id;
+  dev.usbClue = (await prisma.clues.create({ data: { case_id: c, code: "DEV-USB-02", title: "USB stick", evidence_id: dev.usb }, select: { clue_id: true } })).clue_id;
+  await prisma.image_regions.create({ data: { case_id: c, scene_id: dev.scene, region_type: "area", x: 0.1, y: 0.1, w: 0.2, h: 0.2, clue_id: dev.usbClue, observed_details: "A USB stick. On the desk." } });
+  dev.laptop = (await prisma.evidence_items.create({ data: { case_id: c, origin_type: "police", media_type: "digital", code: "E-21", title: "Laptop" }, select: { evidence_id: true } })).evidence_id;
+  dev.laptopClue = (await prisma.clues.create({ data: { case_id: c, code: "DEV-LAPTOP-02", title: "Laptop", evidence_id: dev.laptop }, select: { clue_id: true } })).clue_id;
+  await prisma.image_regions.create({ data: { case_id: c, scene_id: dev.scene, region_type: "area", x: 0.6, y: 0.6, w: 0.2, h: 0.2, clue_id: dev.laptopClue, observed_details: "A laptop.", revealed_text: "Sesame42" } });
+
+  const inside = async (code: string, title: string, clue: bigint, hidden = false) =>
+    (await prisma.evidence_items.create({ data: { case_id: c, origin_type: "police", media_type: "image", code, title, file_url: `/media/${files.inDevice}`, container_clue_id: clue, is_hidden_initially: hidden }, select: { evidence_id: true } })).evidence_id;
+  dev.usbFile = await inside("E-22", "Photo on the USB", dev.usbClue);
+  dev.usbHidden = await inside("E-23", "Deleted photo on the USB", dev.usbClue, true);
+  dev.laptopFile = await inside("E-24", "Mail on the laptop", dev.laptopClue);
+  dev.hiddenRule = (await prisma.unlock_rules.create({ data: { case_id: c, trigger_type: "clue_found", trigger_clue_id: need("devClue"), unlock_evidence_id: dev.usbHidden }, select: { rule_id: true } })).rule_id;
+  await publishFixtures(c);   // filled as a draft, then published (v4.9)
   for (const who of ["a", "b"]) expect((await request(guarded).post(`/api/cases/${c}/open`).set(auth(who))).status).toBe(200);
   const pa = await prisma.case_progress.findUniqueOrThrow({ where: { case_id_user_id: { case_id: c, user_id: need("a") } }, select: { progress_id: true } });
   await prisma.progress_unlocks.create({ data: { progress_id: pa.progress_id, rule_id: need("rule") } });
@@ -97,7 +127,11 @@ beforeAll(async () => {
 
 afterAll(async () => {
   for (const key of Object.values(files)) rmSync(path.join(uploadDir, key), { force: true });
-  await prisma.cases.deleteMany({ where: { case_number: `TEST-FA-${RUN}` } });
+  for (const stored of copied) {                    // "findings/<uuid>.png" under the uploads folder
+    rmSync(path.join(uploadDir, stored.replace(/^\/?(uploads\/|media\/)?/, "")), { force: true });
+    rmSync(path.resolve("uploads", stored.replace(/^\/?(uploads\/|media\/)?/, "")), { force: true });
+  }
+  await purgeTestCases({ numbers: [`TEST-FA-${RUN}`] });
   await prisma.users.deleteMany({ where: { username: { startsWith: `fa_${RUN.toLowerCase()}_` } } });
 }, 60_000);
 
@@ -222,14 +256,250 @@ describe("links the API sends", () => {
   });
 });
 
-/* Files inside a closed device, read through the API. These need the reviewed changes in
-   Mayar's files (scene.service.ts inspectPoint records "open_container"; finding.service.ts
-   loadDeviceFileForPlayer checks it), so they are pending until she reviews them. */
-describe("files inside a closed device (pending: needs the changes in Mayar's files)", () => {
-  it.todo("GET /api/documents/pages/:id/lines for a file in a device the player has not opened is 404");
-  it.todo("saving a finding (device_file, file_area, text_selection) and enhance on such a file is 404");
-  it.todo("after the player opens the device on the scene (POST /scenes/:id/inspect) its visible files open");
-  it.todo("a hidden file inside an opened device stays closed until its own unlock rule fires");
-  it.todo("player B does not get player A's opened device");
-  it.todo("opening the same device twice records one open_container row and costs 0 points");
+/* Files inside a device, read through the API (Mayar's open_container record: scene.service inspectPoint /
+   unlockDevice record it, finding.service loadDeviceFileForPlayer requires it for THIS player). */
+describe("files inside a device", () => {
+  const need2 = (k: string) => {
+    const v = dev[k];
+    if (typeof v !== "bigint") throw new Error(`device fixture ${k} was not created`);
+    return v;
+  };
+  const inspect = (who: string, x: number, y: number) =>
+    request(guarded).post(`/api/scenes/${need2("scene")}/inspect`).set(auth(who)).send({ x, y, tolerance: 0 });
+  const saveFile = (who: string, k: string) =>
+    request(guarded).post("/api/findings").set(auth(who)).send({ kind: "device_file", evidence_id: String(need2(k)) });
+  const opened = async (who: string, clueKey: string) => prisma.progress_activity.findMany({
+    where: { progress_id: await progressOf(who), idempotency_key: `open_container:${need2(clueKey)}` },
+    select: { points_delta: true, action_type: true },
+  });
+  let fileLink: (evidenceId: bigint, userId: bigint) => string | null;
+
+  beforeAll(async () => {
+    const { signedFileUrl } = await import("../../src/services/file-access.service.js");
+    fileLink = (evidenceId, userId) => signedFileUrl(`/media/${files.inDevice}`, evidenceId, userId);
+  }, 120_000);
+
+  it("a file in a device the player has not opened is 404 everywhere (finding, page lines, signed /api/files link)", T, async () => {
+    expect((await saveFile("a", "usbFile")).status).toBe(404);
+    expect((await request(guarded).get(`/api/documents/pages/${need2("usbFile")}/lines`).set(auth("a"))).status).toBe(404);
+    const link = fileLink(need2("usbFile"), need("a"))!;
+    expect((await request(guarded).get(pathOf(link))).status).toBe(404);              // a valid signature does not open a closed device
+    expect(await opened("a", "usbClue")).toHaveLength(0);
+  });
+
+  it("after the player opens the device on the scene, its visible files open (finding and signed link)", T, async () => {
+    const r = await inspect("a", 0.2, 0.2);
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ type: "device", device: { locked: false } });
+    const names = r.body.device.files.map((f: any) => f.name);
+    expect(names).toContain("Photo on the USB");
+    expect(names).not.toContain("Deleted photo on the USB");                           // hidden: not listed
+    const link = r.body.device.files.find((f: any) => f.name === "Photo on the USB").file_url;
+    expect(link).toMatch(/\/api\/files\/\d+\?/);
+    expect((await request(guarded).get(pathOf(link))).status).toBe(200);
+  });
+
+  it("a hidden file inside an opened device stays closed until its own unlock rule fires", T, async () => {
+    expect((await saveFile("a", "usbHidden")).status).toBe(404);
+    expect((await request(guarded).get(pathOf(fileLink(need2("usbHidden"), need("a"))!))).status).toBe(404);
+    await prisma.progress_unlocks.create({ data: { progress_id: await progressOf("a"), rule_id: need2("hiddenRule") } });
+    expect((await request(guarded).get(pathOf(fileLink(need2("usbHidden"), need("a"))!))).status).toBe(200);
+  });
+
+  it("player B does not get player A's opened device", T, async () => {
+    expect((await saveFile("b", "usbFile")).status).toBe(404);
+    expect((await request(guarded).get(pathOf(fileLink(need2("usbFile"), need("b"))!))).status).toBe(404);
+    // A's link (signed for A) does not become B's either: it is bound to A
+    expect(await opened("b", "usbClue")).toHaveLength(0);
+  });
+
+  // Mayar's fix bd8ccb7: saveDeviceFile reads the finding's file through evidence_items, and saving again
+  // returns the same finding (already_saved). The saved file is a copy, owned by the player's finding.
+  it("after opening, a device file is saved as ONE finding of player A only, usable in Notebook, Timeline and Board", T, async () => {
+    expect((await inspect("a", 0.2, 0.2)).status).toBe(200);                         // the USB is open for A
+    const first = await saveFile("a", "usbFile");
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    expect(first.body).toMatchObject({ title: "Photo on the USB", already_saved: false });
+    expect(first.body.display_code).toMatch(/^F-\d{3}$/);
+    const findingId: string = first.body.finding_id;
+    const row = await prisma.evidence_items.findUniqueOrThrow({ where: { evidence_id: BigInt(findingId) } });
+    copied.push(row.file_url!);
+    expect(row).toMatchObject({ origin_type: "investigator", progress_id: await progressOf("a"), case_id: need("case") });
+    expect(row.file_url).not.toBe(`/media/${files.inDevice}`);                        // its own copy, not the police file
+
+    const again = await saveFile("a", "usbFile");
+    expect(again.status, JSON.stringify(again.body)).toBe(200);
+    expect(again.body).toMatchObject({ finding_id: findingId, display_code: first.body.display_code, already_saved: true });
+    expect(await prisma.findings.count({ where: { progress_id: await progressOf("a"), src_evidence_id: need2("usbFile") } })).toBe(1);
+
+    // the signed link opens the copy (same bytes); the bare file without a signature does not
+    for (const link of [first.body.image_url, again.body.image_url]) {
+      const got = await request(guarded).get(pathOf(link)).buffer(true).parse((res, cb) => {
+        const parts: Buffer[] = []; res.on("data", (c: Buffer) => parts.push(c)); res.on("end", () => cb(null, Buffer.concat(parts)));
+      });
+      expect(got.status).toBe(200);
+      expect((got.body as Buffer).toString()).toBe(`file inDevice ${RUN}`);
+    }
+    expect((await request(guarded).get(pathOf(first.body.image_url).split("?")[0])).status).toBe(404);
+
+    // Evidence: exactly one finding for A; nothing of it for B
+    const evA = await request(guarded).get(`/api/cases/${need("case")}/evidence`).set(auth("a"));
+    expect(evA.status).toBe(200);
+    const mine = evA.body.findings.filter((f: any) => f.from?.evidence_id === String(need2("usbFile")));
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ evidence_id: findingId, title: "Photo on the USB", display_code: first.body.display_code });
+    expect((await request(guarded).get(pathOf(mine[0].file_url))).status).toBe(200);
+    const evB = await request(guarded).get(`/api/cases/${need("case")}/evidence`).set(auth("b"));
+    expect(JSON.stringify(evB.body)).not.toContain(findingId);
+    expect(JSON.stringify(evB.body)).not.toContain(row.file_url!.replace(/^.*\//, ""));
+
+    // usable in A's Notebook, Timeline and Board; refused (404) for B
+    const base = `/api/cases/${need("case")}`;
+    const ref = { kind: "evidence", ref_id: findingId };
+    const note = await request(guarded).post(`${base}/notes`).set(auth("a")).send({ category: "observation", title: "USB photo", attachments: [ref] });
+    expect(note.status, JSON.stringify(note.body)).toBe(201);
+    const event = await request(guarded).post(`${base}/timeline`).set(auth("a")).send({ source: ref, event_time: "2026-10-14T20:00:00Z", title: "Photo taken" });
+    expect(event.status, JSON.stringify(event.body)).toBe(201);
+    const node = await request(guarded).post(`${base}/board/nodes`).set(auth("a")).send(ref);
+    expect(node.status, JSON.stringify(node.body)).toBe(201);
+    expect((await request(guarded).post(`${base}/notes`).set(auth("b")).send({ category: "observation", title: "x", attachments: [ref] })).status).toBe(404);
+    expect((await request(guarded).post(`${base}/timeline`).set(auth("b")).send({ source: ref, event_time: "2026-10-14T20:00:00Z", title: "x" })).status).toBe(404);
+    expect((await request(guarded).post(`${base}/board/nodes`).set(auth("b")).send(ref)).status).toBe(404);
+  });
+
+  /* Mayar's 33afe02: createFinding locks the player's case_progress row and checks again inside the
+     transaction, so the same thing saved twice (one after the other or at the same moment) is ONE finding;
+     a request that lost the race removes the files it made. */
+  describe("saving the same thing twice", () => {
+    const area = (who: string, k: string, box: { x: number; y: number; w: number; h: number }) =>
+      request(guarded).post("/api/findings").set(auth(who)).send({ kind: "file_area", evidence_id: String(need2(k)), ...box });
+    const state = async () => prisma.case_progress.findUniqueOrThrow({ where: { progress_id: await progressOf("a") }, select: { finding_seq: true, points_remaining: true } });
+    const savedRows = async () => prisma.progress_activity.count({ where: { progress_id: await progressOf("a"), action_type: "save_finding" } });
+    const findingFiles = () => {
+      const dirs = [...new Set([path.join(uploadDir, "findings"), path.resolve("uploads", "findings")])];
+      return new Set(dirs.flatMap((d) => (existsSync(d) ? readdirSync(d).map((f) => `findings/${f}`) : [])));
+    };
+    const fileOf = async (findingId: string) => (await prisma.evidence_items.findUniqueOrThrow({ where: { evidence_id: BigInt(findingId) } })).file_url!;
+    const added = (before: Set<string>) => [...findingFiles()].filter((f) => !before.has(f)).sort();
+    const bare = (stored: string) => stored.replace(/^\/?(uploads\/|media\/)?/, "");
+
+    it("the same selection saved again is already_saved: same finding, finding_seq and points unchanged", T, async () => {
+      const first = await area("a", "usbFile", { x: 0.1, y: 0.1, w: 0.3, h: 0.3 });
+      expect(first.status, JSON.stringify(first.body)).toBe(201);
+      expect(first.body).toMatchObject({ title: "Selection · Photo on the USB", already_saved: false });
+      copied.push(await fileOf(first.body.finding_id));
+      const s1 = await state();
+      const rows1 = await savedRows();
+      const files1 = findingFiles();
+
+      const again = await area("a", "usbFile", { x: 0.11, y: 0.1, w: 0.3, h: 0.3 });   // the same selection (overlap >= 0.8)
+      expect(again.status, JSON.stringify(again.body)).toBe(200);
+      expect(again.body).toMatchObject({ finding_id: first.body.finding_id, display_code: first.body.display_code, already_saved: true });
+      expect(await state()).toEqual(s1);                                                   // finding_seq and points unchanged
+      expect(await savedRows()).toBe(rows1);                                               // nothing written to the ledger
+      expect(added(files1)).toEqual([]);                                                   // no crop left behind
+    });
+
+    it("three requests at the same moment for the same selection make ONE finding; the losers' crops are removed", T, async () => {
+      const box = { x: 0.5, y: 0.5, w: 0.3, h: 0.3 };
+      const s0 = await state();
+      const rows0 = await savedRows();
+      const files0 = findingFiles();
+      const replies = await Promise.all([area("a", "usbFile", box), area("a", "usbFile", box), area("a", "usbFile", box)]);
+      for (const r of replies) expect([200, 201], JSON.stringify(r.body)).toContain(r.status);
+      expect(replies.filter((r) => r.status === 201)).toHaveLength(1);
+      expect(new Set(replies.map((r) => r.body.finding_id)).size).toBe(1);
+      const kept = await fileOf(replies[0].body.finding_id);
+      copied.push(kept);
+      const sameBox = await prisma.findings.count({ where: { progress_id: await progressOf("a"), src_evidence_id: need2("usbFile"), sel_x: 0.5, sel_y: 0.5 } });
+      expect(sameBox).toBe(1);
+      const s1 = await state();
+      expect(s1.finding_seq).toBe(s0.finding_seq + 1);                                    // one new finding, one number
+      expect(s1.points_remaining).toBe(s0.points_remaining);                               // saving costs nothing, three times neither
+      expect(await savedRows()).toBe(rows0 + 1);
+      expect(added(files0)).toEqual([bare(kept)]);                                         // only the kept crop is on disk
+    });
+
+    it("a device file saved by two requests at the same moment: one finding, and the extra copy is removed", T, async () => {
+      // the hidden USB file was unlocked for A above; its copy is made before the lock, so both requests may copy
+      const files0 = findingFiles();
+      const save = () => request(guarded).post("/api/findings").set(auth("a")).send({ kind: "device_file", evidence_id: String(need2("usbHidden")) });
+      const replies = await Promise.all([save(), save()]);
+      expect(replies.map((r) => r.status).sort(), JSON.stringify(replies.map((r) => r.body))).toEqual([200, 201]);
+      expect(replies[0].body.finding_id).toBe(replies[1].body.finding_id);
+      const kept = await fileOf(replies[0].body.finding_id);
+      copied.push(kept);
+      expect(added(files0)).toEqual([bare(kept)]);
+    });
+
+    it("a really different selection is a new finding; its signed link opens, the bare file does not", T, async () => {
+      const r = await area("a", "usbFile", { x: 0.05, y: 0.6, w: 0.2, h: 0.2 });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      expect(r.body.already_saved).toBe(false);
+      copied.push(await fileOf(r.body.finding_id));
+      const all = await prisma.findings.findMany({ where: { progress_id: await progressOf("a") }, select: { evidence_id: true, display_code: true } });
+      expect(all.filter((f) => String(f.evidence_id) === r.body.finding_id)).toHaveLength(1);
+      expect(new Set(all.map((f) => f.display_code)).size).toBe(all.length);               // every finding its own number
+      const got = await request(guarded).get(pathOf(r.body.image_url));
+      expect(got.status).toBe(200);
+      expect((await request(guarded).get(pathOf(r.body.image_url).split("?")[0])).status).toBe(404);
+    });
+
+    it("saving while the same player writes notes, timeline and board at the same moment: all succeed, no deadlock", T, async () => {
+      const base = `/api/cases/${need("case")}`;
+      const findings = await prisma.findings.findMany({ where: { progress_id: await progressOf("a"), src_evidence_id: need2("usbFile") }, select: { evidence_id: true } });
+      const onBoard = new Set((await prisma.board_nodes.findMany({ where: { progress_id: await progressOf("a") }, select: { evidence_id: true } })).map((n) => String(n.evidence_id)));
+      const free = findings.find((f) => !onBoard.has(String(f.evidence_id)))!;
+      const ref = (id: bigint) => ({ kind: "evidence", ref_id: String(id) });
+      const s0 = await state();
+      const started = Date.now();
+      const replies = await Promise.all([
+        area("a", "usbFile", { x: 0.3, y: 0.05, w: 0.2, h: 0.2 }),
+        request(guarded).post(`${base}/notes`).set(auth("a")).send({ category: "question", title: "Same moment", attachments: [ref(findings[0].evidence_id)] }),
+        request(guarded).post(`${base}/timeline`).set(auth("a")).send({ source: ref(findings[0].evidence_id), event_time: "2026-10-14T21:00:00Z", title: "Same moment" }),
+        request(guarded).post(`${base}/board/nodes`).set(auth("a")).send(ref(free.evidence_id)),
+        area("a", "usbFile", { x: 0.3, y: 0.05, w: 0.2, h: 0.2 }),
+      ]);
+      for (const r of replies) expect(r.status, JSON.stringify(r.body)).toBeLessThan(300);
+      expect(replies[0].body.finding_id).toBe(replies[4].body.finding_id);
+      expect([replies[0].status, replies[4].status].sort()).toEqual([200, 201]);
+      copied.push(await fileOf(replies[0].body.finding_id));
+      expect(Date.now() - started).toBeLessThan(30_000);                                   // nothing waited for a lock timeout
+      expect((await state()).points_remaining).toBe(s0.points_remaining);
+    });
+
+    it("player B sees none of A's findings and cannot save from A's opened device", T, async () => {
+      const mine = await prisma.findings.findMany({ where: { progress_id: await progressOf("a") }, select: { evidence_id: true } });
+      expect(mine.length).toBeGreaterThanOrEqual(5);
+      const evB = JSON.stringify((await request(guarded).get(`/api/cases/${need("case")}/evidence`).set(auth("b"))).body);
+      for (const f of mine) expect(evB).not.toContain(`"${f.evidence_id}"`);
+      expect((await area("b", "usbFile", { x: 0.1, y: 0.1, w: 0.3, h: 0.3 })).status).toBe(404);
+      const board = await request(guarded).post(`/api/cases/${need("case")}/board/nodes`).set(auth("b")).send({ kind: "evidence", ref_id: String(mine[0].evidence_id) });
+      expect(board.status).toBe(404);
+    });
+  });
+
+  it("opening the same device twice records one open_container row that costs 0 points", T, async () => {
+    const before = (await prisma.case_progress.findUniqueOrThrow({ where: { progress_id: await progressOf("a") }, select: { points_remaining: true } })).points_remaining;
+    expect((await inspect("a", 0.2, 0.2)).status).toBe(200);
+    const rows = await opened("a", "usbClue");
+    expect(rows).toEqual([{ points_delta: 0, action_type: "open_container" }]);
+    const after = (await prisma.case_progress.findUniqueOrThrow({ where: { progress_id: await progressOf("a") }, select: { points_remaining: true } })).points_remaining;
+    expect(after).toBe(before);
+  });
+
+  it("a locked device records nothing until the right password; a wrong one records nothing either", T, async () => {
+    const r = await inspect("a", 0.7, 0.7);
+    expect(r.body).toMatchObject({ type: "device", device: { locked: true, files: [] } });
+    expect(await opened("a", "laptopClue")).toHaveLength(0);
+    expect((await saveFile("a", "laptopFile")).status).toBe(404);
+    const unlock = (password: string) => request(guarded).post(`/api/scenes/${need2("scene")}/devices/${need2("laptopClue")}/unlock`).set(auth("a")).send({ password });
+    expect((await unlock("wrong")).status).toBe(422);
+    expect(await opened("a", "laptopClue")).toHaveLength(0);
+    expect((await unlock("sesame42")).status).toBe(200);                               // not case sensitive (Mayar's rule)
+    expect(await opened("a", "laptopClue")).toHaveLength(1);
+    expect((await request(guarded).get(pathOf(fileLink(need2("laptopFile"), need("a"))!))).status).toBe(200);
+    expect((await request(guarded).get(pathOf(fileLink(need2("laptopFile"), need("b"))!))).status).toBe(404);
+    expect(await opened("b", "laptopClue")).toHaveLength(0);
+  });
 });
