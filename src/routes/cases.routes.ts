@@ -6,6 +6,7 @@ import * as notebookController from "../controllers/notebook.controller.js";
 import * as timelineController from "../controllers/timeline.controller.js";
 import * as boardController from "../controllers/board.controller.js";
 import * as pointsController from "../controllers/points.controller.js";
+import * as notificationController from "../controllers/notification.controller.js";
 
 export const casesRouter = Router();
 
@@ -49,3 +50,7 @@ casesRouter.delete("/:caseId/board/connections/:connectionId", requireAuth, boar
 
 // the player's Investigation Points: balance, costs, last entries of the ledger
 casesRouter.get("/:caseId/points", requireAuth, pointsController.getPoints);
+
+// Unlock notifications (Step 3.8): only this player's, only for items already visible to him
+casesRouter.get("/:caseId/notifications", requireAuth, notificationController.listNotifications);
+casesRouter.post("/:caseId/notifications/seen", requireAuth, notificationController.markSeen);
