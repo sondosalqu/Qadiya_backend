@@ -24,6 +24,11 @@ export async function publishCase(req: Request, res: Response) {
   res.json(await importService.publishCase(caseId));
 }
 
+export async function publishCheck(req: Request, res: Response) {
+  const { caseId } = caseIdParamSchema.parse(req.params);
+  res.json(await importService.publishCheck(caseId));
+}
+
 export async function deleteCase(req: Request, res: Response) {
   const { caseId } = caseIdParamSchema.parse(req.params);
   await importService.deleteDraft(caseId);

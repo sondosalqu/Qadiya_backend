@@ -26,5 +26,6 @@ adminCasesRouter.post("/:caseId/unlock-rules", gameRules.createRule);
 adminCasesRouter.put("/:caseId/unlock-rules/:ruleId", gameRules.updateRule);
 adminCasesRouter.delete("/:caseId/unlock-rules/:ruleId", gameRules.deleteRule);
 
+adminCasesRouter.get("/:caseId/publish-check", adminCasesController.publishCheck);   // read only: what blocks the publish
 adminCasesRouter.post("/:caseId/publish", adminCasesController.publishCase);
 adminCasesRouter.delete("/:caseId", adminCasesController.deleteCase);

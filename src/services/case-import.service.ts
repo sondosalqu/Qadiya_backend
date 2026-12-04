@@ -8,6 +8,7 @@ import type { Prisma } from "../generated/prisma/client.js";
 import { mediaUrlsOf } from "./case-media.service.js";
 import { withDraftCase } from "./draft-guard.service.js";
 import { removeUnreferenced } from "./file-refs.service.js";
+import { checkReachability } from "./reachability.service.js";
 
 /* =====================================================================
    استيراد قضية من ملف Word (للأدمن)
@@ -397,11 +398,15 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
 }
 
 // ---------- publish ----------
-export async function publishCase(caseId: bigint) {
-  const found = await prisma.cases.findUnique({
+export interface PublishIssue { code: string; message: string; kind?: string; id?: string; item_code?: string | null; chain?: string[] }
+
+/* Everything that must hold before players get the case. Read only; run with the publish transaction
+   (case row locked) or a read-only snapshot (publish-check). Errors block the publish, warnings do not.
+   The messages name hidden things: they go to the admin routes only. */
+export async function publishReport(db: Tx, caseId: bigint): Promise<{ problems: PublishIssue[]; warnings: PublishIssue[] }> {
+  const found = await db.cases.findUnique({
     where: { case_id: caseId },
     select: {
-      publish_status: true,
       crime_scenes: { where: { image_url: null }, select: { title: true } },
       // دليل صورة أو فيديو بدون ملف
       evidence_items: { where: { origin_type: "police", media_type: { in: ["image", "video"] }, file_url: null }, select: { code: true, title: true, media_type: true } },
@@ -409,81 +414,57 @@ export async function publishCase(caseId: bigint) {
     },
   });
   if (!found) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
-  if (found.publish_status !== "draft") throw new HttpError(409, "Only a draft case can be published", "NOT_A_DRAFT");
-
-  const problems: string[] = [
-    ...found.crime_scenes.map((s) => `scene ${s.title} has no image`),
-    ...found.evidence_items.map((e) => `evidence ${e.code} ${e.title} has no ${e.media_type === "video" ? "video" : "image"}`),
+  const problems: PublishIssue[] = [
+    ...found.crime_scenes.map((s) => ({ code: "SCENE_WITHOUT_IMAGE", message: `scene ${s.title} has no image` })),
+    ...found.evidence_items.map((e) => ({ code: "EVIDENCE_WITHOUT_FILE", message: `evidence ${e.code} ${e.title} has no ${e.media_type === "video" ? "video" : "image"}` })),
   ];
   const sol = found.case_solutions;
-  if (!sol) problems.push("the case has no solution");
+  if (!sol) problems.push({ code: "NO_SOLUTION", message: "the case has no solution" });
   else {
-    if (!sol._count.solution_culprits) problems.push("the solution has no culprit");
-    if (!sol._count.solution_timeline) problems.push("the solution timeline is empty");
+    if (!sol._count.solution_culprits) problems.push({ code: "NO_CULPRIT", message: "the solution has no culprit" });
+    if (!sol._count.solution_timeline) problems.push({ code: "NO_SOLUTION_TIMELINE", message: "the solution timeline is empty" });
   }
 
   // كل نظام كاميرات (CCTV-) فيه فيديو واحد على الأقل، وإلا ما في إشي يشوفه اللاعب.
   // (SQL مش _count: اسم العلاقة أطول من 63 حرف، و Postgres بيقص الـalias تبع Prisma)
-  const emptyCctv = await prisma.$queryRaw<{ code: string }[]>`
+  const emptyCctv = await db.$queryRaw<{ code: string }[]>`
     SELECT c.code FROM clues c
      WHERE c.case_id = ${caseId} AND c.code LIKE 'CCTV-%'
        AND NOT EXISTS (SELECT 1 FROM evidence_items e WHERE e.container_clue_id = c.clue_id AND e.media_type = 'video')
      ORDER BY c.code`;
-  for (const c of emptyCctv) problems.push(`CCTV ${c.code} has no video in it`);
+  for (const c of emptyCctv) problems.push({ code: "CCTV_WITHOUT_VIDEO", message: `CCTV ${c.code} has no video in it` });
 
-  const warnings = await publishWarnings(caseId);
-  if (problems.length) throw new HttpError(422, "The case cannot be published yet", "NOT_PUBLISHABLE", { problems, warnings });
-
-  await prisma.cases.update({ where: { case_id: caseId }, data: { publish_status: "published", updated_at: new Date() } });
-  return { caseId, publish_status: "published", warnings };
+  // Step 3.5: can the player reach every Part B item, every container file, every critical clue?
+  const reach = await checkReachability(db, caseId);
+  return { problems: [...problems, ...reach.problems], warnings: reach.warnings };
 }
 
-export interface PublishWarning { code: string; message: string }
+/* one transaction under the case lock (withDraftCase): the checks see the case exactly as it is
+   published, and no admin change can land between the checks and the publish */
+export async function publishCase(caseId: bigint) {
+  return withDraftCase(caseId, async (tx) => {
+    const { problems, warnings } = await publishReport(tx, caseId);
+    if (problems.length)
+      throw new HttpError(422, "The case cannot be published yet", "NOT_PUBLISHABLE",
+        { problems: problems.map((p) => p.message), details: problems, warnings });
 
-/* تحذيرات بس، مش أخطاء: خطوة المستطيلات وخطوة قواعد الـunlock لسا مش مبنيين، ولو كانوا
-   أخطاء ما كنا رح نقدر ننشر ولا قضية. بيصيروا أخطاء لما تنبني الخطوتين (docs/TODO.md) */
-async function publishWarnings(caseId: bigint): Promise<PublishWarning[]> {
-  // كل حاوية إلها منطقة على مشهد جريمة (المكان اللي اللاعب بيلاقيها فيه)
-  const noRegion = await prisma.$queryRaw<{ code: string; evidence: string | null }[]>`
-    SELECT c.code, e.code AS evidence
-      FROM clues c LEFT JOIN evidence_items e ON e.evidence_id = c.evidence_id
-     WHERE c.case_id = ${caseId} AND c.code ~ '^(DEV|DOC|BOOK|CCTV)-'
-       AND NOT EXISTS (SELECT 1 FROM image_regions r
-                        WHERE r.case_id = c.case_id AND r.scene_id IS NOT NULL
-                          AND (r.clue_id = c.clue_id OR (c.evidence_id IS NOT NULL AND r.linked_evidence_id = c.evidence_id)))
-     ORDER BY c.code`;
+    // v4.10: the database lets a draft become published only in a transaction that says it passed these checks
+    await tx.$executeRaw`SELECT set_config('qadiya.publish_checked', ${String(caseId)}, true)`;
+    const done = await tx.cases.updateMany({ where: { case_id: caseId, publish_status: "draft" }, data: { publish_status: "published", updated_at: new Date() } });
+    if (done.count !== 1) throw new HttpError(409, "Only a draft case can be published", "NOT_A_DRAFT");
+    return { caseId, publish_status: "published", warnings };
+  }, "The case");
+}
 
-  // كل إشي مخفي (Part B) إله قاعدة unlock بتكشفه، وإلا ما رح يبيّن للاعب أبداً
-  const hidden = await prisma.$queryRaw<{ kind: string; label: string }[]>`
-    SELECT 'person' AS kind, coalesce(p.code, p.full_name) AS label FROM persons p
-     WHERE p.case_id = ${caseId} AND p.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_person_id = p.person_id)
-    UNION ALL
-    SELECT 'evidence', e.code FROM evidence_items e
-     WHERE e.case_id = ${caseId} AND e.origin_type = 'police' AND e.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_evidence_id = e.evidence_id)
-    UNION ALL
-    SELECT 'statement', coalesce(s.title, 'statement #' || s.display_order) FROM statements s
-     WHERE s.case_id = ${caseId} AND s.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_statement_id = s.statement_id)
-    UNION ALL
-    SELECT 'report', coalesce(r.source, r.title) FROM police_reports r
-     WHERE r.case_id = ${caseId} AND r.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_report_id = r.report_id)
-    UNION ALL
-    SELECT 'observation', left(o.description, 60) FROM police_observations o
-     WHERE o.case_id = ${caseId} AND o.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_observation_id = o.observation_id)
-    UNION ALL
-    SELECT 'post', coalesce(sp.code, 'post #' || sp.post_id) FROM social_posts sp
-     WHERE sp.case_id = ${caseId} AND sp.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_post_id = sp.post_id)
-    UNION ALL
-    SELECT 'scene', coalesce(cs.code, cs.title) FROM crime_scenes cs
-     WHERE cs.case_id = ${caseId} AND cs.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_scene_id = cs.scene_id)
-    UNION ALL
-    SELECT 'connection', pc.relation_label FROM person_connections pc
-     WHERE pc.case_id = ${caseId} AND pc.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_connection_id = pc.connection_id)`;
-
-  return [
-    ...noRegion.map((r) => ({ code: "CONTAINER_WITHOUT_REGION",
-      message: `container ${r.code}${r.evidence ? ` (${r.evidence})` : ""} has no region on a crime scene` })),
-    ...hidden.map((h) => ({ code: "HIDDEN_WITHOUT_UNLOCK_RULE", message: `hidden ${h.kind} ${h.label} has no unlock rule that reveals it` })),
-  ];
+/** The same checks without publishing (admin only): a read-only snapshot of the case. */
+export async function publishCheck(caseId: bigint) {
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe("SET TRANSACTION READ ONLY");        // it can never write, whatever it calls
+    const c = await tx.cases.findUnique({ where: { case_id: caseId }, select: { publish_status: true } });
+    if (!c) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
+    const { problems, warnings } = await publishReport(tx, caseId);
+    return { case_id: String(caseId), publish_status: c.publish_status, ready: problems.length === 0, problems, warnings };
+  }, { isolationLevel: "RepeatableRead", timeout: 30_000 });
 }
 
 // ---------- delete (draft بس) ----------

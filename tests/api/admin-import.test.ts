@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import request from "supertest";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
+import { makeCaseReachable, purgeTestCases } from "./fixtures.js";
 import { signToken } from "../../src/utils/jwt.js";
 
 /* The admin import API, against the real database.
@@ -40,7 +41,7 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(async () => {
-  await prisma.cases.deleteMany({ where: { case_number: { startsWith: PREFIX } } });
+  await purgeTestCases({ prefix: PREFIX });
   if (userId) await prisma.users.delete({ where: { user_id: userId } });
 }, 60_000);
 
@@ -161,8 +162,13 @@ describe("POST /import/commit → publish", () => {
     await prisma.evidence_items.updateMany({
       where: { case_id: BigInt(caseId), media_type: { in: ["image", "video"] } }, data: { file_url: "https://example.test/evidence.bin" },
     });
+    // 3.5: every Part B item needs a rule the player can reach, every critical clue a region
+    const refused = await request(app).post(`/api/admin/cases/${caseId}/publish`).set(auth(admin));
+    expect(refused.status).toBe(422);
+    expect(refused.body.details.map((d: any) => d.code)).toContain("HIDDEN_WITHOUT_UNLOCK_RULE");
+    await makeCaseReachable(BigInt(caseId));
     const r = await request(app).post(`/api/admin/cases/${caseId}/publish`).set(auth(admin));
-    expect(r.status).toBe(200);
+    expect(r.status, JSON.stringify(r.body).slice(0, 600)).toBe(200);
 
     const list = await request(app).get("/api/cases").set(auth(player));
     expect(list.body.cases.map((c: any) => String(c.case_id))).toContain(caseId);

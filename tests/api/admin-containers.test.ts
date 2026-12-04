@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import request from "supertest";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
+import { makeCaseReachable, purgeTestCases } from "./fixtures.js";
 import { signToken } from "../../src/utils/jwt.js";
 import { extractCase } from "../../src/importer/extract.js";
 
@@ -47,7 +48,7 @@ beforeAll(async () => {
 }, 120_000);
 
 afterAll(async () => {
-  await prisma.cases.deleteMany({ where: { case_number: `TEST-CNT-${RUN}` } });
+  await purgeTestCases({ numbers: [`TEST-CNT-${RUN}`] });   // published by the test
   if (userId) await prisma.users.delete({ where: { user_id: userId } });
 }, 60_000);
 
@@ -119,23 +120,30 @@ describe("publish with containers", () => {
     expect(r.body.problems).toContain("CCTV CCTV-CAM-01 has no video in it");
   });
 
-  it("with its video it publishes; containers without a region and hidden items without an unlock rule are only warnings", T, async () => {
+  it("with its video it is still refused (3.5): hidden items without a rule and files of containers that never open", T, async () => {
     const cctv = await prisma.clues.findFirstOrThrow({ where: { case_id: ours(), code: "CCTV-CAM-01" }, select: { clue_id: true } });
     await prisma.evidence_items.updateMany({ where: { case_id: ours(), code: "E-03" }, data: { container_clue_id: cctv.clue_id } });
 
     const r = await publish();
-    expect(r.status).toBe(200);
-    expect(r.body.publish_status).toBe("published");
-    const w = r.body.warnings as { code: string; message: string }[];
-    expect(w.filter((x) => x.code === "CONTAINER_WITHOUT_REGION").map((x) => x.message).sort()).toEqual([
-      "container BOOK-DIARY-01 (E-06) has no region on a crime scene",
-      "container CCTV-CAM-01 (E-02) has no region on a crime scene",
-    ]);
-    expect(w).toContainEqual({ code: "HIDDEN_WITHOUT_UNLOCK_RULE", message: "hidden evidence E-05 has no unlock rule that reveals it" });
-    expect(w.filter((x) => x.code === "HIDDEN_WITHOUT_UNLOCK_RULE").length)
+    expect(r.status).toBe(422);
+    expect(r.body.problems).not.toContain("CCTV CCTV-CAM-01 has no video in it");
+    const d = r.body.details as { code: string; message: string; item_code?: string }[];
+    expect(d).toContainEqual(expect.objectContaining({ code: "HIDDEN_WITHOUT_UNLOCK_RULE", message: "hidden evidence E-05 Shoes with flour and blood on the soles has no unlock rule that reveals it" }));
+    // every Part B item of the file is listed (none has a rule yet)
+    expect(d.filter((x) => x.code === "HIDDEN_WITHOUT_UNLOCK_RULE").length)
       .toBe(extraction.evidence.filter((e: any) => e.hidden).length + extraction.statements.filter((s: any) => s.hidden).length
           + extraction.reports.filter((x: any) => x.hidden).length + extraction.persons.filter((p: any) => p.hidden).length
           + extraction.posts.filter((p: any) => p.hidden).length + extraction.scenes.filter((s: any) => s.hidden).length
           + extraction.observations.filter((o: any) => o.hidden).length + extraction.connections.filter((c: any) => c.hidden).length);
+    // the CCTV video and the diary page are inside containers that have no region on a scene: never opened
+    expect(d.filter((x) => x.code === "CONTAINER_NEVER_OPENED").map((x) => x.item_code).sort()).toEqual(["E-03", "E-07"]);
+    expect((await prisma.cases.findUniqueOrThrow({ where: { case_id: ours() } })).publish_status).toBe("draft");
+  });
+
+  it("once every container has a region and every Part B item a rule, it publishes", T, async () => {
+    await makeCaseReachable(ours());
+    const r = await publish();
+    expect(r.status, JSON.stringify(r.body).slice(0, 600)).toBe(200);
+    expect(r.body.publish_status).toBe("published");
   });
 });
