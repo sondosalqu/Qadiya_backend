@@ -3,6 +3,7 @@ import { requireAuth, requireRole } from "../middleware/auth.js";
 import { uploadDocx, uploadMediaFile, uploadMediaFiles } from "../middleware/upload.js";
 import * as adminCasesController from "../controllers/admin-cases.controller.js";
 import * as gameRules from "../controllers/game-rules.controller.js";
+import * as knowledge from "../controllers/knowledge.controller.js";
 
 export const adminCasesRouter = Router();
 
@@ -25,6 +26,9 @@ adminCasesRouter.put("/:caseId/points", gameRules.updatePoints);
 adminCasesRouter.post("/:caseId/unlock-rules", gameRules.createRule);
 adminCasesRouter.put("/:caseId/unlock-rules/:ruleId", gameRules.updateRule);
 adminCasesRouter.delete("/:caseId/unlock-rules/:ruleId", gameRules.deleteRule);
+
+// Character Knowledge of the case (read); PUT is per person: /api/admin/persons/:personId/knowledge
+adminCasesRouter.get("/:caseId/knowledge", knowledge.getKnowledge);
 
 adminCasesRouter.get("/:caseId/publish-check", adminCasesController.publishCheck);   // read only: what blocks the publish
 adminCasesRouter.post("/:caseId/publish", adminCasesController.publishCase);

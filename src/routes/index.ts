@@ -3,6 +3,7 @@ import { authRouter } from "./auth.routes.js";
 
 import { casesRouter } from "./cases.routes.js";
 import { adminCasesRouter } from "./admin-cases.routes.js";
+import { adminPersonsRouter } from "./admin-persons.routes.js";
 import { sceneRouter } from "./scene.routes.js";
 import { findingRouter } from "./finding.routes.js";
 import { enhanceRouter } from "./enhance.routes.js";
@@ -17,6 +18,7 @@ export const apiRouter = Router();
 apiRouter.use("/auth", authRouter);
 apiRouter.use("/cases", casesRouter);
 apiRouter.use("/admin/cases", adminCasesRouter);
+apiRouter.use("/admin/persons", adminPersonsRouter);
 apiRouter.use("/scenes", sceneRouter);
 apiRouter.use("/findings", findingRouter);
 apiRouter.use("/enhance", enhanceRouter);
