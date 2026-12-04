@@ -2,7 +2,7 @@ import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
 import { extractCase } from "../importer/extract.js";
 import { DocxReadError } from "../importer/read-docx.js";
-import { extractionSchema, importReadyExtractionSchema, type Extraction } from "../importer/schema.js";
+import { extractionSchema, importReadyExtractionSchema, interrogableOf, type Extraction } from "../importer/schema.js";
 import { dayOf, toIso } from "../importer/util/dates.js";
 import type { Prisma } from "../generated/prisma/client.js";
 import { mediaUrlsOf } from "./case-media.service.js";
@@ -75,6 +75,15 @@ function lengthProblems(x: Extraction): Problem[] {
   return out;
 }
 
+// the victim can be interviewed only if the admin chose it (a victim who is alive, or on purpose): a warning, not an error
+function victimProblems(x: Extraction): Problem[] {
+  return x.persons.flatMap((p, i) =>
+    (p.key === x.case.victim || p.role === "victim") && interrogableOf(p, x.case.victim)
+      ? [{ level: "warning" as const, code: "VICTIM_INTERROGABLE", location: null, path: `persons.${i}.interrogable`,
+           message: `${p.name || p.key} is the victim and can be interviewed. Leave it on only if the victim is alive or it is meant so.` }]
+      : []);
+}
+
 async function caseNumberExists(caseNumber: unknown): Promise<boolean> {
   if (typeof caseNumber !== "string" || !caseNumber) return false;
   return !!(await prisma.cases.findUnique({ where: { case_number: caseNumber }, select: { case_id: true } }));
@@ -96,7 +105,7 @@ export async function problemsOf(x: unknown): Promise<{ ready: boolean; problems
     }
 
   const shape = extractionSchema.safeParse(x);
-  if (shape.success) problems.push(...lengthProblems(shape.data));
+  if (shape.success) problems.push(...lengthProblems(shape.data), ...victimProblems(shape.data));
 
   if (await caseNumberExists(body.case?.case_number))
     problems.push({ level: "error", code: "CASE_NUMBER_EXISTS", message: `A case numbered ${body.case!.case_number} already exists.`, location: null, path: "case.case_number" });
@@ -210,6 +219,8 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
       case_id: caseId, code: p.key, full_name: p.name, person_role: p.role, status_label: p.status_label,
       relation_to_victim: p.relation_to_victim, age: p.age, occupation: p.occupation, bio: p.bio,
       stated_alibi: p.stated_alibi, is_hidden_initially: p.hidden, display_order: i + 1,
+      // the admin's choice, or the default (the victim cannot be interviewed); an older request without the field gets the default
+      is_interrogable: interrogableOf(p, x.case.victim),
     })),
     select: { person_id: true, code: true },
   });

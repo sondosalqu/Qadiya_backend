@@ -114,7 +114,7 @@ export async function extractCase(data: Buffer | Uint8Array, limits: Partial<Rea
     documents: split.documents.filter((d) => d.no).map((d) => ({
       no: d.no!, ref: docRef(d), title: d.title, part: d.part, date_added: dates.get(d.no!) ?? null,
     })),
-    persons: people.persons,
+    persons: people.persons.map((p) => ({ ...p, interrogable: null })),   // null = the default rule (no guess here)
     connections: people.connections,
     scenes: ev.scenes,
     evidence: ev.evidence,

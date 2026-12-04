@@ -89,6 +89,9 @@ export const personSchema = z.object({
   relation_to_victim: z.string().nullable(),
   bio: z.string().nullable(),
   stated_alibi: z.string().nullable(),
+  // Can the player interview / confront this person? null = the default rule (interrogableOf),
+  // true / false = the admin's own choice in the review. Missing (an older request) = null.
+  interrogable: z.boolean().nullable().default(null),
   hidden, source, confidence,
 });
 
@@ -530,5 +533,13 @@ export const casePackageSchema = z.object({
 });
 
 export type Extraction = z.infer<typeof extractionSchema>;
+
+/** A person can be interviewed unless the admin chose otherwise; by default the victim cannot.
+    "The victim" is what the admin confirmed in the review: case.victim, or the role "victim".
+    Never guessed from a name or free text. */
+export function interrogableOf(p: { key: string; role: string; interrogable?: boolean | null }, victim: string | null): boolean {
+  if (typeof p.interrogable === "boolean") return p.interrogable;
+  return !(p.key === victim || p.role === "victim");
+}
 export type GameDesign = z.infer<typeof gameDesignSchema>;
 export type CasePackage = z.infer<typeof casePackageSchema>;
