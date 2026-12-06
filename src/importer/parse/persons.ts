@@ -3,6 +3,7 @@ import { STATEMENT_TITLE, type DocSection, type SplitIssue, type SplitResult } f
 import { readFields, headerFields, field, findTable, cellOf, normLabel, listRows } from "../util/fields.js";
 import { normPersonRef } from "../util/codes.js";
 import { NameResolver, type KnownPerson } from "../util/names.js";
+import { parseAppearance, type Appearance } from "../util/appearance.js";
 
 /* =====================================================================
    PARSER — people and their known relationships
@@ -29,6 +30,7 @@ export interface PersonOut {
   relation_to_victim: string | null;
   bio: string | null;
   stated_alibi: string | null;
+  appearance: Appearance | null;
   hidden: boolean;
   source: string;
   confidence: number;
@@ -124,7 +126,7 @@ export function parsePersons(split: SplitResult): PersonsResult {
       if (normPersonRef(p.ref) && normPersonRef(p.ref) !== existing.key)
         issues.push({ level: "error", code: "PERSON_REF_CONFLICT",
           message: `${p.name} is ${existing.key} elsewhere but ${p.ref} here.`, location });
-      for (const k of ["status_label", "age", "occupation", "relation_to_victim", "bio", "stated_alibi"] as const)
+      for (const k of ["status_label", "age", "occupation", "relation_to_victim", "bio", "stated_alibi", "appearance"] as const)
         if (existing[k] === null && p[k] !== null) (existing as any)[k] = p[k];
       existing.hidden = existing.hidden && p.hidden;     // visible anywhere → visible
       return existing;
@@ -154,10 +156,11 @@ export function parsePersons(split: SplitResult): PersonsResult {
       age: { words: ["Age"] },
       occupation: { words: ["Occupation", "Job", "Profession"] },
       relation: { words: ["Relation to Victim", "Relation", "Relationship to Victim", "Relationship"] },
+      appearance: { words: ["Appearance", "Looks", "Physical Description", "Description of Appearance"] },
     });
     // no table: the register may be written as a list of lines
     const rows = t ? t.rows : personListRows(all);
-    const col = t ? t.col : { ref: 0, name: 1, status: 2, age: 3, occupation: 4, relation: 5 };
+    const col = t ? t.col : { ref: 0, name: 1, status: 2, age: 3, occupation: 4, relation: 5, appearance: -1 };
     if (!rows.length) {
       issues.push({ level: "error", code: "NO_PERSONS_TABLE", message: "The persons register has no table with Name and Status columns, and no list such as \"Name — Status — Age\".", location: d.no ?? d.title });
       continue;
@@ -171,7 +174,8 @@ export function parsePersons(split: SplitResult): PersonsResult {
         ref: cellOf(row, col.ref), name, role: roleOf(status), status_label: status,
         age: toAge(cellOf(row, col.age)), occupation: cellOf(row, col.occupation),
         relation_to_victim: relation && relation !== "—" && relation !== "-" ? relation : null,
-        bio: null, stated_alibi: null, hidden: hidden(d), source: docRef(d), confidence: 1,
+        bio: null, stated_alibi: null, appearance: parseAppearance(cellOf(row, col.appearance)),
+        hidden: hidden(d), source: docRef(d), confidence: 1,
       }, d.no ?? d.title);
     }
 
@@ -220,7 +224,8 @@ export function parsePersons(split: SplitResult): PersonsResult {
       upsert({
         ref: field(f, "Person Ref.", "Person Ref", "Person ID"), name, role: roleOf(status), status_label: status,
         age: toAge(field(f, "Age")), occupation: field(f, "Occupation"), relation_to_victim: null,
-        bio: null, stated_alibi: null, hidden: hidden(d), source: field(f, "Document Ref.") ?? docRef(d),
+        bio: null, stated_alibi: null, appearance: parseAppearance(field(f, "Appearance")),
+        hidden: hidden(d), source: field(f, "Document Ref.") ?? docRef(d),
         confidence: 0.9,
       }, `${d.no ?? d.title} > ${u.title}`);
     }
@@ -238,7 +243,7 @@ export function parsePersons(split: SplitResult): PersonsResult {
       const relation = field(f, "Relation", "Relationship");
       upsert({
         ref: field(f, "Person Ref.", "Person Ref"), name, role: "related", status_label: null,
-        age: null, occupation: null, relation_to_victim: null, bio: relation, stated_alibi: null,
+        age: null, occupation: null, relation_to_victim: null, bio: relation, stated_alibi: null, appearance: null,
         hidden: hidden(d), source: docRef(d), confidence: field(f, "Person Ref.") ? 0.9 : 0.6,
       }, `${d.no ?? d.title} > ${s.title}`);
       if (!field(f, "Person Ref.", "Person Ref"))

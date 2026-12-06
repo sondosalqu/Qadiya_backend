@@ -56,7 +56,19 @@ async function interviewedIds(s: PlayerScope, personIds: bigint[]): Promise<Set<
   return new Set(rows.map((r) => id(r.person_id)));
 }
 
-function toPlayerPerson(p: PersonRow, interviewed: Set<string>) {
+async function appearances(personIds: bigint[]): Promise<Map<string, Record<string, unknown>>> {
+  if (personIds.length === 0) return new Map();
+  const rows = await prisma.$queryRaw<{ person_id: bigint; appearance: unknown }[]>`
+    SELECT person_id, to_jsonb(p) -> 'appearance' AS appearance FROM persons p WHERE person_id = ANY(${personIds}::bigint[])`;
+  const out = new Map<string, Record<string, unknown>>();
+  for (const r of rows) {
+    const a = r.appearance;
+    if (a && typeof a === "object" && !Array.isArray(a)) out.set(id(r.person_id), a as Record<string, unknown>);
+  }
+  return out;
+}
+
+function toPlayerPerson(p: PersonRow, interviewed: Set<string>, looks = new Map<string, Record<string, unknown>>()) {
   return {
     person_id: id(p.person_id),
     code: p.code,
@@ -69,6 +81,7 @@ function toPlayerPerson(p: PersonRow, interviewed: Set<string>) {
     bio: p.bio,
     stated_alibi: p.stated_alibi,
     photo_url: fileUrl(p.photo_url),
+    appearance: looks.get(id(p.person_id)) ?? null,
     is_interrogable: p.is_interrogable,
     interview_started: interviewed.has(id(p.person_id)),
   };
@@ -195,8 +208,9 @@ export async function listPeople(userId: bigint, caseId: bigint) {
     select: personSelect,
     orderBy: [{ display_order: "asc" }, { person_id: "asc" }],
   });
-  const interviewed = await interviewedIds(s, people.map((p) => p.person_id));
-  return { people: people.map((p) => toPlayerPerson(p, interviewed)) };
+  const ids = people.map((p) => p.person_id);
+  const [interviewed, looks] = await Promise.all([interviewedIds(s, ids), appearances(ids)]);
+  return { people: people.map((p) => toPlayerPerson(p, interviewed, looks)) };
 }
 
 /** GET /api/cases/:caseId/people/:personId — profile, connections, statements. A hidden person is 404, like a missing one. */
@@ -210,7 +224,7 @@ export async function getPerson(userId: bigint, caseId: bigint, personId: bigint
   });
   if (!p) throw new HttpError(404, "Person not found", "PERSON_NOT_FOUND");
 
-  const [connections, statements, interviewed] = await Promise.all([
+  const [connections, statements, interviewed, looks] = await Promise.all([
     // the connection is visible AND both people are visible
     prisma.person_connections.findMany({
       where: {
@@ -234,11 +248,12 @@ export async function getPerson(userId: bigint, caseId: bigint, personId: bigint
       orderBy: [{ display_order: "asc" }, { statement_id: "asc" }],
     }),
     interviewedIds(s, [personId]),
+    appearances([personId]),
   ]);
 
   return {
     person: {
-      ...toPlayerPerson(p, interviewed),
+      ...toPlayerPerson(p, interviewed, looks),
       connections: connections.map((c) => {
         const aIsHim = c.person_a_id === personId;
         return {

@@ -26,8 +26,9 @@ type NewFinding = {
   mediaType: string;
   fileUrl: string | null;
   thumbnailUrl: string | null;
-  createdVia: "manual" | "scene_selection" | "enhance" | "ocr";
+  createdVia: "manual" | "scene_selection" | "enhance" | "ocr" | "lab_comparison";
   srcEvidenceId?: bigint;
+  srcComparisonId?: bigint;
   srcSceneId?: bigint;
   sel?: Box;
   cropKey?: string;
@@ -36,6 +37,7 @@ type NewFinding = {
   ocrText?: string;
 
   findExisting?: (db: Db) => Promise<SavedResult | null>;
+  onCreated?: (db: Db, evidenceId: bigint) => Promise<void>;
 };
 
 type Db = Prisma.TransactionClient;
@@ -96,6 +98,7 @@ export async function createFinding(f: NewFinding) {
         created_via: f.createdVia,
         src_evidence_id: f.srcEvidenceId,
         src_scene_id: f.srcSceneId,
+        src_comparison_id: f.srcComparisonId,
         sel_x: f.sel?.x,
         sel_y: f.sel?.y,
         sel_w: f.sel?.w,
@@ -106,6 +109,8 @@ export async function createFinding(f: NewFinding) {
         clue_id: f.clueId,
       },
     });
+
+    if (f.onCreated) await f.onCreated(tx, evidence.evidence_id);
 
     const notifications = f.clueId ? await unlockByClue(f.progressId, f.caseId, f.clueId, tx) : [];
 

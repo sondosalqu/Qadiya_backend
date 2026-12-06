@@ -215,6 +215,16 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
   const personId = new Map(people.map((r) => [r.code!, r.person_id]));
   const pid = (key: string) => personId.get(key)!;
 
+  const looks = x.persons.filter((p) => p.appearance);
+  if (looks.length) {
+    const col = await tx.$queryRaw<{ ok: boolean }[]>`
+      SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'persons' AND column_name = 'appearance') AS ok`;
+    if (col[0]?.ok) {
+      for (const p of looks)
+        await tx.$executeRaw`UPDATE persons SET appearance = ${JSON.stringify(p.appearance)}::jsonb WHERE person_id = ${pid(p.key)}`;
+    }
+  }
+
   if (x.case.victim)
     await tx.cases.update({ where: { case_id: caseId }, data: { victim_person_id: pid(x.case.victim) } });
 
