@@ -2,7 +2,7 @@ import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
 import { extractCase } from "../importer/extract.js";
 import { DocxReadError } from "../importer/read-docx.js";
-import { extractionSchema, importReadyExtractionSchema, interrogableOf, type Extraction } from "../importer/schema.js";
+import { extractionSchema, importReadyExtractionSchema, interrogableOf, rejectedCharacterSchema, type Extraction } from "../importer/schema.js";
 import { dayOf, toIso } from "../importer/util/dates.js";
 import type { Prisma } from "../generated/prisma/client.js";
 import { mediaUrlsOf } from "./case-media.service.js";
@@ -106,6 +106,11 @@ function characterProblems(x: Extraction): Problem[] {
     max(c.personality, SHEET_LIMITS.personality, "personality");
     max(c.speaking_style, SHEET_LIMITS.speaking_style, "speaking_style");
     c.facts.forEach((f, j) => max(f.fact, SHEET_LIMITS.fact, `facts.${j}.fact`));
+    // the interview only admits true facts (interrogation.service), so such a lie never comes out in the game
+    c.facts.forEach((f, j) => {
+      if (f.disclosure === "on_confront" && !f.truthful)
+        add("warning", "LIE_WHEN_CONFRONTED", `fact ${j + 1} is a Lie told When Confronted. A confrontation only brings out true facts, so the player will never hear it. For a lie the character tells, write Free; for what the evidence brings out, write True.`, `facts.${j}.truthful`);
+    });
     if (c.facts.length > SHEET_LIMITS.facts) add("error", "TOO_MANY_FACTS", `at most ${SHEET_LIMITS.facts} facts (now ${c.facts.length}).`, "facts");
 
     if (c.voice_name === null) add("warning", "VOICE_NOT_SET", "no voice is chosen, so the default voice is used.", "voice_name");
@@ -121,6 +126,20 @@ function characterProblems(x: Extraction): Problem[] {
   return out;
 }
 
+// what section 8 says but could not be accepted: every reason, at its place. Read from the items themselves, not
+// from extraction.issues, so dropping an issue never lets one through
+function rejectedProblems(list: unknown): Problem[] {
+  const parsed = rejectedCharacterSchema.array().safeParse(list ?? []);
+  if (!parsed.success) return [];                    // the shape errors come from the gate
+  return parsed.data.flatMap((r, i) => {
+    if (r.removed) return [];
+    const at = (item: { reasons: { code: string; message: string }[]; source: string }, path: string) =>
+      item.reasons.map((q): Problem => ({ level: "error", code: q.code, message: q.message, location: item.source, path }));
+    return [...at(r, `characters_rejected.${i}`),
+      ...(r.kind === "sheet" ? r.inner.flatMap((n, j) => at(n, `characters_rejected.${i}.inner.${j}`)) : [])];
+  });
+}
+
 async function caseNumberExists(caseNumber: unknown): Promise<boolean> {
   if (typeof caseNumber !== "string" || !caseNumber) return false;
   return !!(await prisma.cases.findUnique({ where: { case_number: caseNumber }, select: { case_id: true } }));
@@ -134,10 +153,14 @@ export async function problemsOf(x: unknown): Promise<{ ready: boolean; problems
   if (Array.isArray(body.issues))
     for (const i of body.issues) problems.push({ level: i.level, code: i.code, message: i.message, location: i.location ?? null, path: null });
 
+  const rejected = rejectedProblems(body.characters_rejected);
+  problems.push(...rejected);
+
   const gate = importReadyExtractionSchema.safeParse(x);
   if (!gate.success)
     for (const i of gate.error.issues) {
       if (i.path[0] === "issues") continue;           // الأخطاء نفسها مكتوبة فوق
+      if (i.path[0] === "characters_rejected" && i.path.length === 2 && rejected.length) continue;   // the reasons are above
       problems.push({ level: "error", code: "SCHEMA", message: i.message, location: null, path: i.path.join(".") });
     }
 
@@ -228,7 +251,11 @@ function timelineDates(incidentAt: string | null, timeline: GroundTruth["timelin
 }
 
 async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, userId: bigint): Promise<CommitResult> {
-  const notSaved: CommitResult["notSaved"] = [];
+  // what the admin removed from the character sheets on purpose: never saved, never silent
+  const notSaved: CommitResult["notSaved"] = x.characters_rejected.map((r) => ({
+    what: `Character sheets: ${r.original.replace(/\s*\n\s*/g, " · ").slice(0, 300)}`,
+    reason: `removed by the admin in the review (${r.reasons.map((q) => q.code).join(", ")})`,
+  }));
   const g = x.ground_truth;
 
   // 1. القضية (draft)

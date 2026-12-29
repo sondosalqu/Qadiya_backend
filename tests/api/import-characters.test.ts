@@ -5,6 +5,7 @@ import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
 import { makeCaseReachable, purgeTestCases } from "./fixtures.js";
 import { signToken } from "../../src/utils/jwt.js";
+import { FAULTY, withCharacterSheets } from "../importer/faulty-characters.js";
 
 /* Character Sheets (Part C, section 8) through the import API: preview → commit → Characters page, and
    what players get. Neon test branch only (test-database.ts); its own users and TEST-CHR-… cases,
@@ -87,6 +88,129 @@ describe("validate: voice, look and limits", () => {
   it("a sheet of the victim is a warning (the victim is not interviewed)", T, async () => {
     const r = await post("validate", numbered("V", (x) => { x.characters[1].person = x.case.victim; }));
     expect([r.body.ready, warningsOf(r)]).toEqual([true, ["CHARACTER_NOT_INTERROGABLE"]]);
+  });
+});
+
+describe("a Word file with mistakes in its character sheets", () => {
+  let f0: any, first: any;
+  const faulty = (n: string, change: (x: any) => void = () => {}) => {
+    const x = structuredClone(f0); x.case.case_number = `${PREFIX}-${n}`; change(x); return x;
+  };
+  const cases = () => prisma.cases.count({ where: { case_number: { startsWith: PREFIX } } });
+  const open = (x: any) => x.characters_rejected.filter((r: any) => !r.removed);
+  const find = (x: any, text: string) => x.characters_rejected.find((r: any) => r.original.includes(text));
+
+  beforeAll(async () => {
+    const r = await request(app).post("/api/admin/cases/import/preview").set(auth(admin)).attach("file", await withCharacterSheets(FAULTY), "faulty.docx");
+    expect(r.status).toBe(200);
+    first = r.body; f0 = r.body.extraction;
+  }, 60_000);
+
+  it("the preview shows every mistake at its place; none of them is an issue that can be dismissed", () => {
+    expect(first.ready).toBe(false);
+    const errors = first.problems.filter((p: any) => p.level === "error" && p.code !== "CASE_NUMBER_EXISTS");
+    expect(new Set(errors.map((p: any) => p.code))).toEqual(new Set(["CHARACTER_WITHOUT_NAME", "UNKNOWN_CHARACTER", "DUPLICATE_CHARACTER", "BAD_FACTS_TABLE",
+      "UNKNOWN_CHARACTER_FIELD", "DUPLICATE_CHARACTER_FIELD", "FACT_WITHOUT_TEXT", "BAD_DISCLOSURE", "BAD_TRUTH", "REVEAL_MISSING", "REVEAL_NOT_ALLOWED",
+      "REVEAL_SEVERAL_REFS", "REVEAL_STATEMENT", "UNKNOWN_REVEAL_REF", "UNKNOWN_VOICE", "BAD_APPEARANCE"]));
+    for (const p of errors) expect(p.path, p.code).toMatch(/^characters(_rejected)?\.\d+/);
+    expect(f0.issues.filter((i: any) => i.level === "error")).toEqual([]);
+    expect(f0.characters.map((c: any) => [c.person, c.facts.length])).toEqual([["P-02", 2]]);
+    expect(find(f0, "Hatem Salih")).toMatchObject({ kind: "sheet", sheet: { voice_name: "Puck", facts: [{ fact: "I found Mr. Saeed on the floor." }] }, inner: [{ kind: "fact" }] });
+  });
+
+  it("dropping every issue does not let a rejected item through; nothing is written", T, async () => {
+    const before = await cases();
+    const x = faulty("DROP", (y) => { y.issues = []; y.characters[0].voice_name = "Charon"; y.characters[0].appearance = null; });
+    const v = await post("validate", x);
+    expect([v.body.ready, new Set(v.body.problems.filter((p: any) => p.level === "error").map((p: any) => p.path.split(".")[0]))]).toEqual([false, new Set(["characters_rejected"])]);
+    expect((await post("commit", x)).status).toBe(422);
+    // one single item left, or one whose reasons, text or shape were taken away, is refused as well
+    const last = (r: any) => faulty("DROP", (y) => { y.issues = []; y.characters = []; y.characters_rejected = [r]; });
+    const item = find(f0, "I owe money");
+    for (const r of [item, find(f0, "Hatem Salih"), { ...item, reasons: [] }, { ...item, removed: true, reasons: [] }, { ...item, removed: true, original: "" }, { removed: true }]) {
+      const c = await post("commit", last(r));
+      expect(c.status, JSON.stringify(r).slice(0, 80)).toBe(422);
+      expect(c.body.problems.some((p: any) => p.level === "error" && p.path.startsWith("characters_rejected.0"))).toBe(true);
+    }
+    expect(await cases()).toBe(before);
+  });
+
+  it("corrected and removed on purpose: the corrections are saved, and the result names what was removed", T, async () => {
+    const x = faulty("FIX", (y) => {
+      const rami = y.characters[0];
+      rami.voice_name = "Charon"; rami.appearance = { ...rami.appearance, hair_style: "short" };
+      const take = (text: string) => { const i = y.characters_rejected.findIndex((r: any) => r.original.includes(text)); return y.characters_rejected.splice(i, 1)[0]; };
+      const parked = take("I parked in the alley").draft;
+      rami.facts.push({ ...parked, truthful: true, revealed_by: { kind: "evidence", key: "E-03" } });
+      const debts = take("I owe money").draft;
+      rami.facts.push({ ...debts, disclosure: "never" });
+      const h = take("Hatem Salih");
+      y.characters.push({ person: "P-03", ...h.sheet, source: h.source });
+      y.characters_rejected.push(...h.inner.map((n: any) => ({ ...n, person: "P-03" })));
+      y.characters[1].facts.push({ ...take("Rami argued").draft, truthful: true });
+      for (const r of y.characters_rejected) r.removed = true;
+    });
+    const count = open(f0).length;
+    expect(x.characters_rejected).toHaveLength(count - 3);
+    const r = await post("commit", x);
+    expect(r.status, JSON.stringify(r.body).slice(0, 600)).toBe(201);
+    expect(r.body.counts).toMatchObject({ character_sheets: 2, character_knowledge: 6 });
+    const people = await saved(r.body.caseId);
+    const facts = (code: string) => people.find((p) => p.code === code)!.character_knowledge.map((k) => [k.fact_text, k.disclosure, k.is_truthful, k.clues?.code ?? null]);
+    expect(facts("P-02")).toEqual([["I was asleep at home.", "free", false, null], ["I never went near the bakery.", "on_confront", false, "CL-E03"],
+      ["I parked in the alley behind the bakery.", "on_confront", true, "CL-E03"], ["I owe money to three people.", "never", true, null]]);
+    expect(facts("P-03")).toEqual([["I found Mr. Saeed on the floor.", "free", true, null], ["Rami argued with his father.", "free", true, null]]);
+    expect(people.find((p) => p.code === "P-03")).toMatchObject({ personality_prompt: "Honest and shy.", voice_name: "Puck" });
+    const gone = r.body.notSaved.filter((n: any) => n.reason.startsWith("removed by the admin"));
+    expect(gone).toHaveLength(count - 3);
+    expect(gone.some((n: any) => n.what.includes("Nervous and quick to anger."))).toBe(true);
+    expect(people.flatMap((p) => p.character_knowledge).some((k) => k.fact_text === "I wear size 43.")).toBe(false);
+  });
+
+  it("a correction is checked like the rest: no invented exhibit, no missing value", T, async () => {
+    const ready = (change: (fact: any) => void) => numbered("CHK", (y) => { const f = { ...find(f0, "I parked").draft, truthful: true, revealed_by: { kind: "evidence", key: "E-03" } }; change(f); y.characters[0].facts.push(f); });
+    expect((await post("validate", ready(() => {}))).body.ready).toBe(true);
+    for (const change of [(f: any) => { f.revealed_by.key = "E-99"; }, (f: any) => { f.revealed_by = null; }, (f: any) => { f.truthful = null; }, (f: any) => { f.disclosure = null; },
+      (f: any) => { f.disclosure = "free"; }, (f: any) => { f.fact = "  "; }]) {
+      const r = await post("commit", ready(change));
+      expect(r.status).toBe(422);
+      expect(r.body.problems.some((p: any) => p.level === "error" && p.path.startsWith("characters.0.facts.4"))).toBe(true);
+    }
+  });
+
+  it("a player cannot use the review routes", T, async () => {
+    for (const what of ["validate", "commit"]) expect((await request(app).post(`/api/admin/cases/import/${what}`).set(auth(player)).send({ extraction: f0 })).status).toBe(403);
+    expect((await request(app).post("/api/admin/cases/import/preview").set(auth(player)).attach("file", EXAMPLE, "x.docx")).status).toBe(403);
+  });
+});
+
+describe("what a sheet needs cannot be deleted under it", () => {
+  const refused = async (path: string, change: (x: any) => void) => {
+    const x = numbered("DEL", change);
+    const r = await post("commit", x);
+    expect(r.status, path).toBe(422);
+    expect(r.body.problems.filter((p: any) => p.level === "error").map((p: any) => p.path)).toContain(path);
+  };
+  it("a person, an exhibit, a post or a clue that a sheet uses: refused at the fact, nothing written", T, async () => {
+    const before = await prisma.cases.count({ where: { case_number: { startsWith: PREFIX } } });
+    const by = (kind: string, key: string) => (x: any) => { x.characters[0].facts[1].revealed_by = { kind, key }; };
+    const at = "characters.0.facts.1.revealed_by.key";
+    await refused("characters.1.person", (x) => { x.persons = x.persons.filter((p: any) => p.key !== "P-03"); });
+    await refused(at, (x) => { x.evidence = x.evidence.filter((e: any) => e.key !== "E-03"); });
+    await refused(at, (x) => { by("post", "POST-01")(x); x.posts = x.posts.filter((p: any) => p.key !== "POST-01"); });
+    await refused(at, (x) => { by("clue", "CL-E04-E05")(x); x.clue_candidates = x.clue_candidates.filter((c: any) => c.key !== "CL-E04-E05"); });
+    await refused("characters_rejected.0.person", (x) => {
+      x.characters_rejected = [{ kind: "field", person: "P-99", source: "C1", original: "Mood: sad", label: "Mood", value: "sad", reasons: [{ code: "UNKNOWN_CHARACTER_FIELD", message: "x" }] }];
+    });
+    expect(await prisma.cases.count({ where: { case_number: { startsWith: PREFIX } } })).toBe(before);
+  });
+});
+
+describe("a Lie told When Confronted", () => {
+  it("is a warning at the fact, and does not stop the import", T, async () => {
+    const r = await post("validate", numbered("LIE", (x) => { x.characters[0].facts[1].truthful = false; }));
+    expect(r.body.ready).toBe(true);
+    expect(r.body.problems).toEqual([expect.objectContaining({ level: "warning", code: "LIE_WHEN_CONFRONTED", path: "characters.0.facts.1.truthful" })]);
   });
 });
 
