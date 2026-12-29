@@ -9,6 +9,7 @@ import { mediaUrlsOf } from "./case-media.service.js";
 import { withDraftCase } from "./draft-guard.service.js";
 import { removeUnreferenced } from "./file-refs.service.js";
 import { checkReachability } from "./reachability.service.js";
+import { appearanceSchema, VOICE_NAMES, type Appearance } from "../validators/knowledge.validator.js";
 
 /* =====================================================================
    استيراد قضية من ملف Word (للأدمن)
@@ -85,6 +86,41 @@ function victimProblems(x: Extraction): Problem[] {
       : []);
 }
 
+// ---------- character sheets (Part C, section 8) ----------
+// the same limits as the Characters page (knowledge.validator), so a saved sheet can always be edited there
+const SHEET_LIMITS = { personality: 4000, speaking_style: 1000, fact: 1000, facts: 50 };
+
+// one of the interview voices, by its name (upper / lower case does not matter). Never a guess: anything else is null
+const voiceNamed = (name: string) => VOICE_NAMES.find((v) => v.toLowerCase() === name.trim().toLowerCase()) ?? null;
+
+function characterProblems(x: Extraction): Problem[] {
+  const out: Problem[] = [];
+  x.characters.forEach((c, i) => {
+    const p = x.persons.find((q) => q.key === c.person);
+    const name = p?.name ?? c.person;
+    const add = (level: Problem["level"], code: string, message: string, path: string) =>
+      out.push({ level, code, message: `${name}: ${message}`, location: c.source, path: `characters.${i}.${path}` });
+    const max = (value: string | null, limit: number, path: string) => {
+      if (value && value.length > limit) add("error", "TOO_LONG", `must be at most ${limit} characters (now ${value.length}).`, path);
+    };
+    max(c.personality, SHEET_LIMITS.personality, "personality");
+    max(c.speaking_style, SHEET_LIMITS.speaking_style, "speaking_style");
+    c.facts.forEach((f, j) => max(f.fact, SHEET_LIMITS.fact, `facts.${j}.fact`));
+    if (c.facts.length > SHEET_LIMITS.facts) add("error", "TOO_MANY_FACTS", `at most ${SHEET_LIMITS.facts} facts (now ${c.facts.length}).`, "facts");
+
+    if (c.voice_name === null) add("warning", "VOICE_NOT_SET", "no voice is chosen, so the default voice is used.", "voice_name");
+    else if (!voiceNamed(c.voice_name)) add("error", "UNKNOWN_VOICE", `"${c.voice_name}" is not an interview voice. Use one of: ${VOICE_NAMES.join(", ")}.`, "voice_name");
+
+    const look = appearanceSchema.safeParse(c.appearance ?? {});
+    if (!look.success)
+      for (const e of look.error.issues) add("error", "BAD_APPEARANCE", `${e.path.join(".").replace(/_/g, " ") || "the look"}: ${e.message}`, ["appearance", ...e.path].join("."));
+
+    if (p && !interrogableOf(p, x.case.victim))
+      add("warning", "CHARACTER_NOT_INTERROGABLE", "cannot be interviewed, so this character sheet is not used in the game.", "person");
+  });
+  return out;
+}
+
 async function caseNumberExists(caseNumber: unknown): Promise<boolean> {
   if (typeof caseNumber !== "string" || !caseNumber) return false;
   return !!(await prisma.cases.findUnique({ where: { case_number: caseNumber }, select: { case_id: true } }));
@@ -106,7 +142,7 @@ export async function problemsOf(x: unknown): Promise<{ ready: boolean; problems
     }
 
   const shape = extractionSchema.safeParse(x);
-  if (shape.success) problems.push(...lengthProblems(shape.data), ...victimProblems(shape.data));
+  if (shape.success) problems.push(...lengthProblems(shape.data), ...victimProblems(shape.data), ...characterProblems(shape.data));
 
   if (await caseNumberExists(body.case?.case_number))
     problems.push({ level: "error", code: "CASE_NUMBER_EXISTS", message: `A case numbered ${body.case!.case_number} already exists.`, location: null, path: "case.case_number" });
@@ -307,6 +343,10 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
   const extra = new Map<string, { key: string; title: string; evidence: string | null }>();
   const timelineClue = g.timeline.map((t) => (t.established_by.kind === "post" ? clueFor(x, extra, "post", t.established_by.key) : null));
   const relationClue = g.relationships.map((r) => (r.to.kind === "object" && r.evidence ? clueFor(x, extra, "evidence", r.evidence) : null));
+  // what reveals a character's fact: an exhibit or a post of this file (its clue), or a clue that is already here.
+  // The gate checked that it exists, so clueFor never makes a clue for something that is not in the case
+  const revealClue = x.characters.map((c) => c.facts.map((f) =>
+    !f.revealed_by ? null : f.revealed_by.kind === "clue" ? f.revealed_by.key : clueFor(x, extra, f.revealed_by.kind, f.revealed_by.key)));
 
   // كل حاوية = clue وحدة: الكود كود الحاوية، والعنوان عنوان الدليل، و evidence_id الدليل نفسه.
   // إذا في clue_candidate بنفس الكود فهي نفس الـclue (أهميتها بتروح لـ solution_clues تحت). باقي الأدلة بدون clue هلأ
@@ -383,6 +423,25 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
   });
   const relationships = await tx.solution_relationships.createMany({ data: relationshipData });
 
+  // 11. الشخصيات (Part C، القسم 8) — سرّي: للمقابلات بس، واللاعب ما بيشوفه. نفس أعمدة صفحة Characters
+  for (const c of x.characters)
+    await tx.persons.update({
+      where: { person_id: pid(c.person) },
+      data: {
+        personality_prompt: c.personality, speaking_style: c.speaking_style,
+        voice_name: c.voice_name === null ? null : voiceNamed(c.voice_name),
+        ...(c.appearance && Object.keys(c.appearance).length ? { appearance: appearanceSchema.parse(c.appearance) satisfies Appearance } : {}),
+      },
+    });
+  const facts = await tx.character_knowledge.createMany({
+    data: x.characters.flatMap((c, i) => c.facts.map((f, j) => {
+      const code = revealClue[i][j];
+      const clue = code === null ? null : clueId.get(code);
+      if (clue === undefined) throw new Error(`Internal error: no clue ${code} for a fact of ${c.person}`);   // rolls everything back
+      return { person_id: pid(c.person), fact_text: f.fact, disclosure: f.disclosure, is_truthful: f.truthful, reveal_clue_id: clue };
+    })),
+  });
+
   return {
     caseId,
     counts: {
@@ -392,6 +451,7 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
       police_observations: observations.count, social_posts: postId.size, social_post_tags: tags.count,
       clues: clueRows.length, case_solutions: 1, solution_culprits: culprits.count,
       solution_clues: solutionClues.count, solution_timeline: timeline.count, solution_relationships: relationships.count,
+      character_sheets: x.characters.length, character_knowledge: facts.count,
     },
     notSaved,
   };

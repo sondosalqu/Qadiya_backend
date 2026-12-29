@@ -1,0 +1,201 @@
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { readFileSync } from "node:fs";
+import request from "supertest";
+import { createApp } from "../../src/app.js";
+import { prisma } from "../../src/lib/prisma.js";
+import { makeCaseReachable, purgeTestCases } from "./fixtures.js";
+import { signToken } from "../../src/utils/jwt.js";
+
+/* Character Sheets (Part C, section 8) through the import API: preview → commit → Characters page, and
+   what players get. Neon test branch only (test-database.ts); its own users and TEST-CHR-… cases,
+   deleted at the end. */
+
+const app = createApp();
+const EXAMPLE = readFileSync("tests/importer/template/QADIYA_Case_Example.docx");
+const RUN = Math.random().toString(36).slice(2, 8).toUpperCase();
+const PREFIX = `TEST-CHR-${RUN}`;
+const T = { timeout: 90_000 };
+const user = (role: "admin" | "investigator") => {
+  const name = `chr_${role}_${RUN.toLowerCase()}`;
+  return prisma.users.create({ data: { full_name: name, username: name, email: `${name}@test.local`, password_hash: "not-a-real-hash", role, email_verified_at: new Date() }, select: { user_id: true } });
+};
+const userIds: bigint[] = [];
+let admin = "", player = "";
+let x0: any;                                                    // the example, as the preview read it
+
+const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
+const numbered = (n: string, change: (x: any) => void = () => {}) => {
+  const x = structuredClone(x0); x.case.case_number = `${PREFIX}-${n}`; change(x); return x;
+};
+const post = (what: "validate" | "commit", extraction: unknown) =>
+  request(app).post(`/api/admin/cases/import/${what}`).set(auth(admin)).send({ extraction });
+const errorsOf = (r: any) => r.body.problems.filter((p: any) => p.level === "error").map((p: any) => p.code);
+const warningsOf = (r: any) => r.body.problems.filter((p: any) => p.level === "warning").map((p: any) => p.code);
+const saved = (caseId: string) => prisma.persons.findMany({
+  where: { case_id: BigInt(caseId) }, orderBy: { display_order: "asc" },
+  select: { person_id: true, code: true, personality_prompt: true, speaking_style: true, voice_name: true, appearance: true, is_interrogable: true,
+            character_knowledge: { orderBy: { knowledge_id: "asc" }, select: { fact_text: true, disclosure: true, is_truthful: true, clues: { select: { code: true, case_id: true, evidence_id: true } } } } },
+});
+
+beforeAll(async () => {
+  const [a, p] = [await user("admin"), await user("investigator")];
+  userIds.push(a.user_id, p.user_id);
+  admin = signToken({ sub: String(a.user_id), role: "admin" });
+  player = signToken({ sub: String(p.user_id), role: "investigator" });
+  const r = await request(app).post("/api/admin/cases/import/preview").set(auth(admin)).attach("file", EXAMPLE, "example.docx");
+  expect(r.status).toBe(200);
+  x0 = r.body.extraction;
+}, 60_000);
+
+afterAll(async () => {
+  await purgeTestCases({ prefix: PREFIX });
+  await prisma.users.deleteMany({ where: { user_id: { in: userIds } } });
+}, 60_000);
+
+describe("validate: voice, look and limits", () => {
+  it("the example is ready, with no problem about its characters", T, async () => {
+    const r = await post("validate", numbered("V"));
+    expect(r.body.ready).toBe(true);
+    expect(r.body.problems).toEqual([]);
+  });
+
+  it("no voice is a warning, on an existing sheet only; an unknown voice is an error", T, async () => {
+    const none = await post("validate", numbered("V", (x) => { x.characters[0].voice_name = null; }));
+    expect([none.body.ready, warningsOf(none), errorsOf(none)]).toEqual([true, ["VOICE_NOT_SET"], []]);
+    const noSheets = await post("validate", numbered("V", (x) => { x.characters = []; }));
+    expect([noSheets.body.ready, noSheets.body.problems]).toEqual([true, []]);
+    const older = await post("validate", numbered("V", (x) => { delete x.characters; }));
+    expect([older.body.ready, older.body.problems]).toEqual([true, []]);
+    for (const v of ["Rami", "", "Charon2", "default"]) {
+      const bad = await post("validate", numbered("V", (x) => { x.characters[0].voice_name = v; }));
+      expect([bad.body.ready, errorsOf(bad)], v).toEqual([false, ["UNKNOWN_VOICE"]]);
+      expect(bad.body.problems[0].path).toBe("characters.0.voice_name");
+    }
+  });
+
+  it("a wrong look, a text that is too long and too many facts are errors", T, async () => {
+    for (const look of [{ hair_style: "curly" }, { skin_tone: "brown" }, { glasses: "maybe" }, { hat: "red" }]) {
+      const r = await post("validate", numbered("V", (x) => { x.characters[0].appearance = look; }));
+      expect([r.body.ready, errorsOf(r)], JSON.stringify(look)).toEqual([false, ["BAD_APPEARANCE"]]);
+    }
+    const long = await post("validate", numbered("V", (x) => { x.characters[0].personality = "a".repeat(4001); x.characters[0].facts[0].fact = "b".repeat(1001); }));
+    expect(errorsOf(long)).toEqual(["TOO_LONG", "TOO_LONG"]);
+    const many = await post("validate", numbered("V", (x) => { x.characters[1].facts = Array.from({ length: 51 }, () => x.characters[1].facts[0]); }));
+    expect(errorsOf(many)).toEqual(["TOO_MANY_FACTS"]);
+  });
+
+  it("a sheet of the victim is a warning (the victim is not interviewed)", T, async () => {
+    const r = await post("validate", numbered("V", (x) => { x.characters[1].person = x.case.victim; }));
+    expect([r.body.ready, warningsOf(r)]).toEqual([true, ["CHARACTER_NOT_INTERROGABLE"]]);
+  });
+});
+
+describe("commit", () => {
+  let caseId = "";
+
+  it("saves who they are, the voice, the look, and every fact with its own clue", T, async () => {
+    const x = numbered("A", (y) => {
+      y.characters[0].voice_name = "charon";                                                                  // any case → the exact name
+      y.characters[1].facts.push(
+        { fact: "I saw the post.", disclosure: "on_confront", truthful: true, revealed_by: { kind: "post", key: "POST-01" } },
+        { fact: "I moved the drawer.", disclosure: "on_confront", truthful: false, revealed_by: { kind: "evidence", key: "E-05" } },   // only part of a pair clue
+        { fact: "I moved it twice.", disclosure: "on_confront", truthful: true, revealed_by: { kind: "evidence", key: "E-05" } },
+        { fact: "The shoes match.", disclosure: "on_confront", truthful: true, revealed_by: { kind: "clue", key: "CL-E04-E05" } });
+    });
+    const r = await post("commit", x);
+    expect(r.status, JSON.stringify(r.body).slice(0, 500)).toBe(201);
+    caseId = r.body.caseId;
+    expect(r.body.counts).toMatchObject({ character_sheets: 2, character_knowledge: 10 });
+
+    const people = await saved(caseId);
+    const by = (code: string) => people.find((p) => p.code === code)!;
+    expect(by("P-02")).toMatchObject({
+      personality_prompt: x0.characters[0].personality, speaking_style: x0.characters[0].speaking_style, voice_name: "Charon",
+      appearance: { skin_tone: "#C68642", hair_style: "short", hair_color: "#2B1B10", facial_hair: "beard", headwear: "none", glasses: false, shirt_color: "#1F3A5F" },
+    });
+    const facts = (code: string) => by(code).character_knowledge.map((k) => [k.disclosure, k.is_truthful, k.clues?.code ?? null]);
+    expect(facts("P-02")).toEqual([["free", false, null], ["on_confront", true, "CL-E03"], ["on_confront", true, "BOOK-DIARY-01"], ["never", true, null]]);
+    expect(facts("P-03")).toEqual([["free", true, null], ["free", true, null],
+      ["on_confront", true, "CL-POST01"], ["on_confront", false, "CL-E05"], ["on_confront", true, "CL-E05"], ["on_confront", true, "CL-E04-E05"]]);
+    // the others get nothing: no voice, no look, no facts are made up
+    for (const code of ["P-01", "P-04"])
+      expect(by(code)).toMatchObject({ personality_prompt: null, speaking_style: null, voice_name: null, appearance: null, character_knowledge: [] });
+
+    // every clue is of this case, once, and the one that was made points to the real exhibit
+    const clues = await prisma.clues.findMany({ where: { case_id: BigInt(caseId) }, select: { code: true, evidence_items: { select: { code: true } } } });
+    expect(new Set(clues.map((c) => c.code)).size).toBe(clues.length);
+    expect(clues.find((c) => c.code === "CL-E05")?.evidence_items?.code).toBe("E-05");
+    const before = new Set([...x0.clue_candidates.map((c: any) => c.key), ...x0.containers.map((c: any) => c.key)]);
+    expect(clues.map((c) => c.code).filter((c) => !before.has(c))).toEqual(["CL-E05"]);
+  });
+
+  it("the Characters page reads it, and it can be saved there again", T, async () => {
+    const r = await request(app).get(`/api/admin/cases/${caseId}/knowledge`).set(auth(admin));
+    expect(r.status).toBe(200);
+    const rami = r.body.persons.find((p: any) => p.code === "P-02");
+    expect(rami.facts.map((f: any) => f.reveal_clue?.code ?? null)).toEqual([null, "CL-E03", "BOOK-DIARY-01", null]);
+    const put = await request(app).put(`/api/admin/persons/${rami.person_id}/knowledge`).set(auth(admin)).send({
+      personality_prompt: rami.personality_prompt, voice_name: "Charon", appearance: { hair_style: "short" },
+      facts: rami.facts.map((f: any) => ({ knowledge_id: f.knowledge_id, fact_text: f.fact_text, disclosure: f.disclosure, is_truthful: f.is_truthful, reveal_clue_id: f.reveal_clue?.clue_id ?? null })),
+    });
+    expect(put.status, JSON.stringify(put.body).slice(0, 300)).toBe(200);
+  });
+
+  it("a wrong reference writes nothing at all: no case, no clue", T, async () => {
+    const cases = await prisma.cases.count({ where: { case_number: { startsWith: PREFIX } } });
+    const bad: [string, (x: any) => void][] = [
+      ["evidence", (x) => { x.characters[0].facts[1].revealed_by = { kind: "evidence", key: "E-99" }; }],
+      ["clue", (x) => { x.characters[0].facts[1].revealed_by = { kind: "clue", key: "CL-MADEUP" }; }],
+      ["missing", (x) => { x.characters[0].facts[1].revealed_by = null; }],
+      ["person", (x) => { x.characters[0].person = "P-99"; }],
+      ["voice", (x) => { x.characters[0].voice_name = "Nobody"; }],
+      ["truth", (x) => { delete x.characters[0].facts[0].truthful; }],
+    ];
+    for (const [what, change] of bad) expect((await post("commit", numbered("BAD", change))).status, what).toBe(422);
+    expect(await prisma.cases.count({ where: { case_number: { startsWith: PREFIX } } })).toBe(cases);
+    expect(await prisma.clues.count({ where: { code: "CL-MADEUP" } })).toBe(0);
+  });
+
+  it("a failure while the sheets are written rolls the whole case back", T, async () => {
+    // a NUL character passes the text rules but PostgreSQL refuses it: it fails at the LAST step of the transaction
+    const r = await post("commit", numbered("ROLL", (x) => { x.characters[1].facts[1].fact = "broken \u0000 text"; }));
+    expect(r.status).toBeGreaterThanOrEqual(400);
+    expect(await prisma.cases.count({ where: { case_number: `${PREFIX}-ROLL` } })).toBe(0);
+  });
+
+  it("a case without sheets saves as before: no voice, no look, no knowledge, no extra clue", T, async () => {
+    const r = await post("commit", numbered("OLD", (x) => { delete x.characters; }));
+    expect(r.status).toBe(201);
+    expect(r.body.counts).toMatchObject({ character_sheets: 0, character_knowledge: 0, clues: new Set([...x0.clue_candidates, ...x0.containers].map((c: any) => c.key)).size });
+    for (const p of await saved(r.body.caseId))
+      expect(p).toMatchObject({ personality_prompt: null, speaking_style: null, voice_name: null, appearance: null, character_knowledge: [] });
+  });
+
+  it("players never get a fact, a personality or a way of speaking", T, async () => {
+    const id = BigInt(caseId);
+    await prisma.crime_scenes.updateMany({ where: { case_id: id }, data: { image_url: "https://example.test/scene.jpg" } });
+    await prisma.evidence_items.updateMany({ where: { case_id: id, media_type: { in: ["image", "video"] } }, data: { file_url: "https://example.test/evidence.bin" } });
+    await makeCaseReachable(id);
+    const published = await request(app).post(`/api/admin/cases/${caseId}/publish`).set(auth(admin));
+    expect(published.status, JSON.stringify(published.body).slice(0, 600)).toBe(200);
+
+    const people = await saved(caseId);
+    const rami = people.find((p) => p.code === "P-02")!;
+    const get = (path: string) => request(app).get(`/api/cases/${caseId}${path}`).set(auth(player));
+    const opened = await request(app).post(`/api/cases/${caseId}/open`).set(auth(player));
+    expect(opened.status).toBe(200);
+    const sent = [JSON.stringify(opened.body)];
+    for (const path of ["/file", "/people", `/people/${rami.person_id}`, "/statements", "/social", "/evidence", "/notes", "/timeline", "/board", "/notifications", "/interviews", `/interviews/${rami.person_id}`]) {
+      const r = await get(path);
+      expect(r.status, path).toBe(200);
+      sent.push(JSON.stringify(r.body));
+    }
+    const secrets = people.flatMap((p) => [p.personality_prompt, p.speaking_style, ...p.character_knowledge.map((k) => k.fact_text)]).filter((s): s is string => !!s);
+    expect(secrets.length).toBeGreaterThan(10);
+    for (const s of [...secrets, "personality_prompt", "speaking_style", "character_knowledge", "is_truthful", "disclosure", "reveal_clue"])
+      expect(sent.join("\n")).not.toContain(s);
+
+    // and the admin's own routes refuse a player
+    expect((await request(app).get(`/api/admin/cases/${caseId}/knowledge`).set(auth(player))).status).toBe(403);
+  });
+});
