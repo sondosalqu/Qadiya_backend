@@ -27,6 +27,10 @@ const need = (o: Ids, k: string) => {
 };
 const auth = (who: string) => ({ Authorization: `Bearer ${tok[who]}` });
 const base = (k: string) => `/api/admin/cases/${need(c[k], "case")}`;
+/** the version an admin has after opening the case now (draft-version.test.ts covers the conflicts) */
+const versions = async (k: string) => (await request(app).get(`${base(k)}/game-rules`).set(auth("admin"))).body;
+const pointsVersion = async (k: string): Promise<string> => (await versions(k)).points_version;
+const ruleVersion = async (k: string, id: string): Promise<string> => (await versions(k)).rules.find((r: any) => r.rule_id === id)?.version ?? "0".repeat(64);
 const rulesOf = (k: string) => prisma.unlock_rules.count({ where: { case_id: need(c[k], "case") } });
 
 async function fill(k: string) {
@@ -134,15 +138,16 @@ describe("Investigation Points", () => {
   const good = { initial_points: 60, cost_start_interview: 4, cost_confront: 1, cost_visual_comparison: 6, cost_advanced_enhance: 0 };
 
   it("a draft's points change; the values are checked (all of them, whole numbers, in range, nothing else)", T, async () => {
-    const r = await request(app).put(`${base("draft")}/points`).set(auth("admin")).send(good);
+    const r = await request(app).put(`${base("draft")}/points`).set(auth("admin")).set("If-Match", await pointsVersion("draft")).send(good);
     expect(r.status, JSON.stringify(r.body)).toBe(200);
     expect(r.body.points).toEqual(good);
     expect(await prisma.cases.findUniqueOrThrow({ where: { case_id: c.draft.case }, select: { initial_points: true, cost_start_interview: true, cost_confront: true, cost_visual_comparison: true, cost_advanced_enhance: true } })).toEqual(good);
+    const version = await pointsVersion("draft");
     for (const bad of [
       { ...good, initial_points: 0 }, { ...good, cost_confront: -1 }, { ...good, cost_start_interview: 2.5 },
       { ...good, initial_points: "60" }, { ...good, cost_advanced_enhance: 5000 },
       (({ cost_confront: _x, ...rest }) => rest)(good), { ...good, publish_status: "published" }, { ...good, case_id: "1" },
-    ]) expect((await request(app).put(`${base("draft")}/points`).set(auth("admin")).send(bad)).status, JSON.stringify(bad)).toBe(422);
+    ]) expect((await request(app).put(`${base("draft")}/points`).set(auth("admin")).set("If-Match", version).send(bad)).status, JSON.stringify(bad)).toBe(422);
     expect((await prisma.cases.findUniqueOrThrow({ where: { case_id: c.draft.case } })).initial_points).toBe(60);
   });
 
@@ -234,7 +239,7 @@ describe("unlock rules on a draft", () => {
     const created = await post(rule("other"), "other");
     expect(created.status).toBe(201);
     const id = created.body.rule.rule_id;
-    const put = await request(app).put(`${base("other")}/unlock-rules/${id}`).set(auth("admin"))
+    const put = await request(app).put(`${base("other")}/unlock-rules/${id}`).set(auth("admin")).set("If-Match", await ruleVersion("other", id))
       .send(rule("other", { target: { kind: "report", id: String(c.other.rep) }, notify_message: "A new report was filed" }));
     expect(put.status, JSON.stringify(put.body)).toBe(200);
     expect(put.body.rule).toMatchObject({ target: { kind: "report", id: String(c.other.rep) }, notify_message: "A new report was filed" });
@@ -242,14 +247,14 @@ describe("unlock rules on a draft", () => {
     expect([row.unlock_report_id, row.unlock_evidence_id]).toEqual([c.other.rep, null]);   // the old target is cleared
 
     // through another case's URL it does not exist
-    expect((await request(app).put(`${base("draft")}/unlock-rules/${id}`).set(auth("admin")).send(rule("draft"))).status).toBe(404);
-    expect((await request(app).delete(`${base("draft")}/unlock-rules/${id}`).set(auth("admin"))).status).toBe(404);
+    expect((await request(app).put(`${base("draft")}/unlock-rules/${id}`).set(auth("admin")).set("If-Match", await ruleVersion("other", id)).send(rule("draft"))).status).toBe(404);
+    expect((await request(app).delete(`${base("draft")}/unlock-rules/${id}`).set(auth("admin")).set("If-Match", await ruleVersion("other", id))).status).toBe(404);
     // an edit that breaks the rules is refused, the rule stays as it was
-    expect((await request(app).put(`${base("other")}/unlock-rules/${id}`).set(auth("admin")).send(rule("other", { trigger_clue_id: String(c.draft.clue) }))).status).toBe(422);
+    expect((await request(app).put(`${base("other")}/unlock-rules/${id}`).set(auth("admin")).set("If-Match", await ruleVersion("other", id)).send(rule("other", { trigger_clue_id: String(c.draft.clue) }))).status).toBe(422);
     expect((await prisma.unlock_rules.findUniqueOrThrow({ where: { rule_id: BigInt(id) } })).trigger_clue_id).toBe(c.other.clue);
 
-    expect((await request(app).delete(`${base("other")}/unlock-rules/${id}`).set(auth("admin"))).status).toBe(204);
-    expect((await request(app).delete(`${base("other")}/unlock-rules/${id}`).set(auth("admin"))).status).toBe(404);
+    expect((await request(app).delete(`${base("other")}/unlock-rules/${id}`).set(auth("admin")).set("If-Match", await ruleVersion("other", id))).status).toBe(204);
+    expect((await request(app).delete(`${base("other")}/unlock-rules/${id}`).set(auth("admin")).set("If-Match", await ruleVersion("other", id))).status).toBe(404);
     expect(await rulesOf("other")).toBe(0);
   });
 });

@@ -12,7 +12,7 @@ export async function getGameRules(req: Request, res: Response) {
 
 export async function updatePoints(req: Request, res: Response) {
   const { caseId } = caseIdParamSchema.parse(req.params);
-  res.json({ points: await rules.updatePoints(caseId, pointsBodySchema.parse(req.body ?? {})) });
+  res.json(await rules.updatePoints(caseId, pointsBodySchema.parse(req.body ?? {}), req.get("If-Match")));
 }
 
 export async function createRule(req: Request, res: Response) {
@@ -22,11 +22,11 @@ export async function createRule(req: Request, res: Response) {
 
 export async function updateRule(req: Request, res: Response) {
   const { caseId, ruleId } = ruleParamsSchema.parse(req.params);
-  res.json({ rule: await rules.updateRule(caseId, ruleId, ruleBodySchema.parse(req.body ?? {})) });
+  res.json({ rule: await rules.updateRule(caseId, ruleId, ruleBodySchema.parse(req.body ?? {}), req.get("If-Match")) });
 }
 
 export async function deleteRule(req: Request, res: Response) {
   const { caseId, ruleId } = ruleParamsSchema.parse(req.params);
-  await rules.deleteRule(caseId, ruleId);
+  await rules.deleteRule(caseId, ruleId, req.get("If-Match"));
   res.status(204).end();
 }

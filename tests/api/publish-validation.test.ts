@@ -189,9 +189,10 @@ describe("the database (v4.10) and the same moment", () => {
         expect(codesOf(r.body.details)).toEqual(["HIDDEN_WITHOUT_UNLOCK_RULE"]);
         expect(await status(o)).toBe("draft");
       } else {
+        const seen = (await request(app).get(`/api/admin/cases/${o.case}/game-rules`).set(auth(admin))).body.rules.find((r: any) => r.rule_id === String(o.rule));
         const [pub, del] = await Promise.all([
           publish(o),
-          request(app).delete(`/api/admin/cases/${o.case}/unlock-rules/${o.rule}`).set(auth(admin)),
+          request(app).delete(`/api/admin/cases/${o.case}/unlock-rules/${o.rule}`).set(auth(admin)).set("If-Match", seen.version),
         ]);
         if (pub.status === 200) {
           expect(del.status).toBe(409);

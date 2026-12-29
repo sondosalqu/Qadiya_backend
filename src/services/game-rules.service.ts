@@ -1,6 +1,7 @@
 import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
 import { withDraftCase, type Tx } from "./draft-guard.service.js";
+import { checkVersion, readIfMatch, versionOf } from "./draft-version.service.js";
 import type { PointsInput, RuleInput, TargetKind } from "../validators/game-rules.validator.js";
 
 /* =====================================================================
@@ -13,6 +14,10 @@ import type { PointsInput, RuleInput, TargetKind } from "../validators/game-rule
    Every change runs in withDraftCase: the case row is locked and must be a draft, in the same
    transaction as the write. A published or archived case answers 409 (and v4.9 refuses it in
    the database as well, for a write that would not come through here).
+
+   The points have one version and every rule has its own (draft-version.service): changing or deleting
+   needs the version the admin saw. Adding a rule needs none: it writes over nothing, and a rule that
+   exists already is refused under the same lock (RULE_EXISTS).
    ===================================================================== */
 
 type Db = Tx | typeof prisma;
@@ -85,6 +90,13 @@ function targetOf(r: RuleRow): { kind: TargetKind; id: string } {
   return { kind, id: String(r[TARGET_COLUMN[kind]]) };
 }
 
+/** every column of the rule as it is saved */
+const ruleVersion = (r: RuleRow) => versionOf("unlock_rule:v1", {
+  rule_id: String(r.rule_id), trigger_type: r.trigger_type, trigger_clue_id: String(r.trigger_clue_id),
+  trigger_person_id: r.trigger_person_id === null ? null : String(r.trigger_person_id), notify_message: r.notify_message,
+  ...Object.fromEntries(KINDS.map((k) => [TARGET_COLUMN[k], r[TARGET_COLUMN[k]] === null ? null : String(r[TARGET_COLUMN[k]])])),
+});
+
 function ruleDto(r: RuleRow, cat: Awaited<ReturnType<typeof catalog>>) {
   const t = targetOf(r);
   const clue = cat.clues.find((c) => c.clue_id === String(r.trigger_clue_id));
@@ -97,28 +109,37 @@ function ruleDto(r: RuleRow, cat: Awaited<ReturnType<typeof catalog>>) {
     trigger_person: person ? { person_id: person.person_id, code: person.code, full_name: person.full_name } : null,
     target: item ?? { ...t, code: null, label: "—", hidden: true },
     notify_message: r.notify_message,
+    version: ruleVersion(r),
   };
 }
 
 const POINTS = { initial_points: true, cost_start_interview: true, cost_confront: true, cost_visual_comparison: true, cost_advanced_enhance: true } as const;
+type PointsRow = Record<keyof typeof POINTS, number>;
+const pointsDto = (c: PointsRow): PointsRow => ({ initial_points: c.initial_points, cost_start_interview: c.cost_start_interview,
+  cost_confront: c.cost_confront, cost_visual_comparison: c.cost_visual_comparison, cost_advanced_enhance: c.cost_advanced_enhance });
+const pointsWithVersion = (c: PointsRow) => ({ points: pointsDto(c), points_version: versionOf("points:v1", pointsDto(c)) });
 
 // ---------- read ----------
+// one snapshot: a version is always the version of exactly what is sent with it
 export async function getGameRules(caseId: bigint) {
-  const c = await prisma.cases.findUnique({
+  return prisma.$transaction((tx) => readGameRules(tx, caseId), { isolationLevel: "RepeatableRead", maxWait: 10_000, timeout: 30_000 });
+}
+
+async function readGameRules(tx: Tx, caseId: bigint) {
+  const c = await tx.cases.findUnique({
     where: { case_id: caseId },
     select: { case_id: true, case_number: true, title: true, publish_status: true, ...POINTS },
   });
   if (!c) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
   const [cat, rules] = await Promise.all([
-    catalog(prisma, caseId),
-    prisma.unlock_rules.findMany({ where: { case_id: caseId }, orderBy: { rule_id: "asc" }, select: ruleSelect }),
+    catalog(tx, caseId),
+    tx.unlock_rules.findMany({ where: { case_id: caseId }, orderBy: { rule_id: "asc" }, select: ruleSelect }),
   ]);
   const revealed = new Set(rules.map((r) => { const t = targetOf(r); return `${t.kind}:${t.id}`; }));
   return {
     case: { case_id: String(c.case_id), case_number: c.case_number, title: c.title, publish_status: c.publish_status,
             editable: c.publish_status === "draft" },
-    points: { initial_points: c.initial_points, cost_start_interview: c.cost_start_interview, cost_confront: c.cost_confront,
-              cost_visual_comparison: c.cost_visual_comparison, cost_advanced_enhance: c.cost_advanced_enhance },
+    ...pointsWithVersion(c),
     rules: rules.map((r) => ruleDto(r, cat)),
     options: { clues: cat.clues, persons: cat.persons, targets: cat.items.filter((i) => i.hidden) },
     // for the admin's overview only (the publish checks are unchanged): hidden items no rule reveals yet
@@ -127,9 +148,11 @@ export async function getGameRules(caseId: bigint) {
 }
 
 // ---------- points ----------
-export async function updatePoints(caseId: bigint, input: PointsInput) {
+export async function updatePoints(caseId: bigint, input: PointsInput, ifMatch: string | undefined) {
   return withDraftCase(caseId, async (tx) => {
-    return tx.cases.update({ where: { case_id: caseId }, data: { ...input, updated_at: new Date() }, select: POINTS });
+    const now = pointsWithVersion(await tx.cases.findUniqueOrThrow({ where: { case_id: caseId }, select: POINTS }));
+    await checkVersion(ifMatch, now.points_version, "Investigation Points", () => now);
+    return pointsWithVersion(await tx.cases.update({ where: { case_id: caseId }, data: { ...input, updated_at: new Date() }, select: POINTS }));
   }, "Investigation Points");
 }
 
@@ -210,23 +233,26 @@ export async function createRule(caseId: bigint, input: RuleInput) {
   }, "Unlock rules");
 }
 
-async function ruleOfCase(tx: Tx, caseId: bigint, ruleId: bigint) {
-  const r = await tx.unlock_rules.findFirst({ where: { rule_id: ruleId, case_id: caseId }, select: { rule_id: true } });
+/** the rule as it is under the lock, still the one the admin saw (404 when it was deleted) */
+async function checkRule(tx: Tx, caseId: bigint, ruleId: bigint, ifMatch: string | undefined) {
+  readIfMatch(ifMatch);
+  const r = await tx.unlock_rules.findFirst({ where: { rule_id: ruleId, case_id: caseId }, select: ruleSelect });
   if (!r) throw new HttpError(404, "No such rule in this case", "RULE_NOT_FOUND");
+  await checkVersion(ifMatch, ruleVersion(r), "This rule", async () => ({ rule: ruleDto(r, await catalog(tx, caseId)) }));
 }
 
-export async function updateRule(caseId: bigint, ruleId: bigint, input: RuleInput) {
+export async function updateRule(caseId: bigint, ruleId: bigint, input: RuleInput, ifMatch: string | undefined) {
   return withDraftCase(caseId, async (tx) => {
-    await ruleOfCase(tx, caseId, ruleId);
+    await checkRule(tx, caseId, ruleId, ifMatch);
     const { cat, data } = await ruleData(tx, caseId, input, ruleId);
     const row = await tx.unlock_rules.update({ where: { rule_id: ruleId }, data: data as never, select: ruleSelect });
     return ruleDto(row, cat);
   }, "Unlock rules");
 }
 
-export async function deleteRule(caseId: bigint, ruleId: bigint) {
+export async function deleteRule(caseId: bigint, ruleId: bigint, ifMatch: string | undefined) {
   await withDraftCase(caseId, async (tx) => {
-    await ruleOfCase(tx, caseId, ruleId);
+    await checkRule(tx, caseId, ruleId, ifMatch);
     await tx.unlock_rules.delete({ where: { rule_id: ruleId } });
   }, "Unlock rules");
 }
