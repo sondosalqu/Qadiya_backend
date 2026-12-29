@@ -126,10 +126,13 @@ Development without the key: allowed, with a warning; signed links are OFF and o
 - What the import listed as NOT SAVED is not in the database, so it cannot be shown again.
 - The same Word file again: a taken number is refused with the saved case in `existing`; changing the number of a file
   whose own number is saved must be confirmed; the same title is only a warning.
-- Two admins (Phase B, part one: Points and unlock rules): `game-rules` sends `points_version` and a `version` with every
+- Two admins (Phase B, parts one and two: Points, unlock rules, Characters): `game-rules` sends `points_version` and a `version` with every
   rule; `PUT /points` and `PUT`/`DELETE /unlock-rules/:ruleId` need it in `If-Match` (428 without it, 409 `DRAFT_CHANGED`
   with `current` when it is old). `draft-version.service.ts` has the shared functions. The backend and the web page go out
-  together: an older page gets 428. Characters, media, regions and publish do not check versions yet.
+  together: an older page gets 428. Media, regions and publish do not check versions yet.
+- Characters: `knowledge` sends every person with `sheet_version` (personality, way of speaking, facts) and `look_version`
+  (voice, 3D look). `PUT /persons/:personId/knowledge` saves one of the two parts and needs its version; a body with both
+  parts is 422. The page merges facts by `knowledge_id` only, never by their text (`Qadiya_web/src/state/sheetMerge.ts`).
 - **Regions are not protected when two admins edit the same case.** `saveRegions` replaces the whole list of one image,
   without `withDraftCase` and without a version. It needs a change in `admin-regions.service.ts` and
   `AdminRegionsPage.tsx` (Mayar). "Last saved" in the list does not move with regions for the same reason.
