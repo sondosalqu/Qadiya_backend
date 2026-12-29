@@ -162,7 +162,7 @@ model character_knowledge {
   reveal_clue_id          BigInt?
   is_truthful             Boolean                   @default(true)
   persons                 persons                   @relation(fields: [person_id], references: [person_id], onDelete: Cascade, onUpdate: NoAction)
-  clues                   clues?                    @relation(fields: [reveal_clue_id], references: [clue_id], onUpdate: NoAction, map: "fk_knowledge_clue")
+  clues                   clues?                    @relation(fields: [reveal_clue_id], references: [clue_id], onDelete: Cascade, onUpdate: NoAction, map: "fk_knowledge_clue") // v4.10.1: an on_confront fact goes with its clue (SET NULL would break its CHECK)
   progress_revealed_facts progress_revealed_facts[]
 }
 
