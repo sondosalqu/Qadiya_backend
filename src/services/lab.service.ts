@@ -497,10 +497,18 @@ export async function compare(userId: bigint, caseId: bigint, body: CompareBody)
       notifications: saved.notifications,
       already_paid: !!before,
       clue_found: !!rule,
+      analysis: analysisOf(mode, result),
     };
   } finally {
     inFlight.delete(lock);
   }
+}
+
+function analysisOf(mode: Mode, result: CompareResult) {
+  if (mode === "change") return "Image alignment (ECC) + difference map (OpenCV)";
+  const raw = result as unknown as Record<string, unknown>;
+  if (!("embedding_model" in raw)) return null;
+  return raw.embedding_model ? "AI model (PP-ShiTuV2) + color, shape and ORB details (OpenCV)" : "OpenCV only (AI model not loaded)";
 }
 
 async function costOf(caseId: bigint) {
