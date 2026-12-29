@@ -4,6 +4,7 @@ import request from "supertest";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
 import { makeCaseReachable, purgeTestCases } from "./fixtures.js";
+import { commitConfirmed } from "./import-helpers.js";
 import { signToken } from "../../src/utils/jwt.js";
 
 /* The admin import API, against the real database.
@@ -21,13 +22,14 @@ const T = { timeout: 90_000 };
 let userId: bigint;
 let admin: string;
 let player: string;
+let original001: any;                      // … and its signed original
 let extraction001: any;                    // QD-001 as read by preview, with a test case number
 
 const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
 const preview = (buf: Buffer, name: string, token = admin) =>
   request(app).post("/api/admin/cases/import/preview").set(auth(token)).attach("file", buf, name);
 const commit = (extraction: unknown) =>
-  request(app).post("/api/admin/cases/import/commit").set(auth(admin)).send({ extraction });
+  commitConfirmed(app, admin, original001, extraction);
 
 beforeAll(async () => {
   const u = await prisma.users.create({
@@ -58,6 +60,7 @@ describe("POST /import/preview", () => {
     expect(r.status).toBe(200);
     const errors = r.body.problems.filter((p: any) => p.level === "error");
     expect(errors).toEqual([expect.objectContaining({ code: "CASE_NUMBER_EXISTS", path: "case.case_number" })]);
+    original001 = r.body.original;
     extraction001 = { ...r.body.extraction, case: { ...r.body.extraction.case, case_number: `${PREFIX}-A` } };
   });
 
@@ -89,14 +92,14 @@ describe("POST /import/validate", () => {
     const x = structuredClone(extraction001);
     const speaker = x.statements[0].person;
     x.persons = x.persons.filter((p: any) => p.key !== speaker);
-    const r = await request(app).post("/api/admin/cases/import/validate").set(auth(admin)).send({ extraction: x });
+    const r = await request(app).post("/api/admin/cases/import/validate").set(auth(admin)).send({ original: original001, extraction: x });
     expect(r.status).toBe(200);
     expect(r.body.ready).toBe(false);
     expect(r.body.problems).toContainEqual(expect.objectContaining({ level: "error", code: "SCHEMA", path: "statements.0.person" }));
   });
 
   it("the edited QD-001 with a new number is ready", T, async () => {
-    const r = await request(app).post("/api/admin/cases/import/validate").set(auth(admin)).send({ extraction: extraction001 });
+    const r = await request(app).post("/api/admin/cases/import/validate").set(auth(admin)).send({ original: original001, extraction: extraction001 });
     expect(r.body.ready).toBe(true);
   });
 });

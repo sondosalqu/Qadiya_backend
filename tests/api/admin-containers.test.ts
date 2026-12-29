@@ -4,6 +4,8 @@ import request from "supertest";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
 import { makeCaseReachable, purgeTestCases } from "./fixtures.js";
+import { commitConfirmed } from "./import-helpers.js";
+import { signOriginal } from "../../src/services/import-original.service.js";
 import { signToken } from "../../src/utils/jwt.js";
 import { extractCase } from "../../src/importer/extract.js";
 
@@ -19,6 +21,7 @@ const T = { timeout: 90_000 };
 let userId: bigint;
 let admin: string;
 let extraction: any;
+let read: any;                             // as the reader made it
 let caseId: bigint;
 // the case this file made. Never undefined in a where: Prisma drops an undefined filter, and the
 // update would then reach every case in the shared database (that happened once with -t).
@@ -39,6 +42,7 @@ beforeAll(async () => {
   admin = signToken({ sub: String(userId), role: "admin" });
 
   const x = await extractCase(readFileSync("tests/importer/template/QADIYA_Case_Example.docx"));
+  read = x;
   extraction = {
     ...x,
     case: { ...x.case, case_number: `TEST-CNT-${RUN}` },
@@ -54,7 +58,7 @@ afterAll(async () => {
 
 describe("commit with containers", () => {
   it("is accepted and saved", T, async () => {
-    const r = await request(app).post("/api/admin/cases/import/commit").set(auth()).send({ extraction });
+    const r = await commitConfirmed(app, admin, signOriginal(read, userId), extraction);
     expect(r.status).toBe(201);
     caseId = BigInt(r.body.caseId);
     expect(r.body.counts).toMatchObject({ containers: 2, evidence_in_containers: 2 });

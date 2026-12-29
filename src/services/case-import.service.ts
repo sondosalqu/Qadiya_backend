@@ -2,6 +2,9 @@ import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
 import { extractCase } from "../importer/extract.js";
 import { DocxReadError } from "../importer/read-docx.js";
+import { compareCases, type Change } from "../importer/changes.js";
+import { actionOf, liveProblems } from "../importer/issue-policy.js";
+import { signOriginal, verifyOriginal } from "./import-original.service.js";
 import { extractionSchema, importReadyExtractionSchema, interrogableOf, rejectedCharacterSchema, type Extraction } from "../importer/schema.js";
 import { dayOf, toIso } from "../importer/util/dates.js";
 import type { Prisma } from "../generated/prisma/client.js";
@@ -13,9 +16,9 @@ import { appearanceSchema, VOICE_NAMES, type Appearance } from "../validators/kn
 
 /* =====================================================================
    استيراد قضية من ملف Word (للأدمن)
-     preview   → بيقرا الملف وبيرجّع الناتج + المشاكل      (ما بيكتب إشي)
-     validate  → بيفحص الـJSON بعد تعديل الأدمن             (ما بيكتب إشي)
-     commit    → بيكتب كل إشي بـ transaction وحدة كـ draft
+     preview   → بيقرا الملف وبيرجّع الناتج + المشاكل + الأصل موقّع   (ما بيكتب إشي)
+     validate  → بيفحص الـJSON بعد تعديل الأدمن وبيقارنه بالأصل      (ما بيكتب إشي)
+     commit    → بيتأكد من الأصل ومن موافقات الأدمن، وبيكتب كل إشي بـ transaction وحدة كـ draft
      publish   → بيتأكد إنها كاملة وبيخليها published
    ===================================================================== */
 
@@ -25,6 +28,7 @@ export interface Problem {
   message: string;
   location: string | null;         // مكانها بملف الورد ("A6 > Post by: X")
   path: string | null;             // مكانها بالـJSON ("persons.2.name")
+  fix_in_word?: true;              // ما بتتصلّح بالمراجعة: لازم ملف Word مصحّح
 }
 
 type Tx = Prisma.TransactionClient;
@@ -145,36 +149,57 @@ async function caseNumberExists(caseNumber: unknown): Promise<boolean> {
   return !!(await prisma.cases.findUnique({ where: { case_number: caseNumber }, select: { case_id: true } }));
 }
 
-// كل مشاكل الـJSON: مشاكل القراءة + قواعد الاستيراد + حدود الداتابيس + رقم القضية
-export async function problemsOf(x: unknown): Promise<{ ready: boolean; problems: Problem[] }> {
+export interface Review {
+  ready: boolean;                  // no error is left (the changes are confirmed separately, when saving)
+  problems: Problem[];
+  changes: Change[] | null;        // null = the edited case has no valid shape yet, so it cannot be compared
+  fingerprint: string | null;      // of exactly this case and these changes; the confirmations are sent with it
+}
+
+/* Everything about an edited case: the reading errors, the rules of the import, the limits of the database,
+   the case number, and what is different from the Word file.
+   `original` is what the reader made (verified, see import-original.service). The reading issues come from IT:
+   the list in the edited case is ignored, so dropping an issue there changes nothing. */
+export async function reviewCase(original: Extraction, x: unknown): Promise<Review> {
   const problems: Problem[] = [];
   const body = (x ?? {}) as Partial<Extraction>;
 
-  if (Array.isArray(body.issues))
-    for (const i of body.issues) problems.push({ level: i.level, code: i.code, message: i.message, location: i.location ?? null, path: null });
+  // "fix" is looked for again in the edited case (liveProblems); "exclude" is a change that must be confirmed
+  for (const i of original.issues) {
+    const action = actionOf(i);
+    if (action === "block" || action === "note")
+      problems.push({ level: i.level, code: i.code, message: i.message, location: i.location, path: null, ...(action === "block" ? { fix_in_word: true as const } : {}) });
+  }
 
   const rejected = rejectedProblems(body.characters_rejected);
   problems.push(...rejected);
 
-  const gate = importReadyExtractionSchema.safeParse(x);
+  const shape = extractionSchema.safeParse(x);
+  const live = shape.success ? liveProblems(shape.data).map((p): Problem => ({ ...p, location: null })) : [];
+  problems.push(...live);
+
+  const gate = importReadyExtractionSchema.safeParse(withoutIssues(x));
   if (!gate.success)
     for (const i of gate.error.issues) {
-      if (i.path[0] === "issues") continue;           // الأخطاء نفسها مكتوبة فوق
       if (i.path[0] === "characters_rejected" && i.path.length === 2 && rejected.length) continue;   // the reasons are above
-      problems.push({ level: "error", code: "SCHEMA", message: i.message, location: null, path: i.path.join(".") });
+      const path = i.path.join(".");
+      if (live.some((p) => p.level === "error" && p.path === path)) continue;
+      problems.push({ level: "error", code: "SCHEMA", message: i.message, location: null, path });
     }
 
-  const shape = extractionSchema.safeParse(x);
   if (shape.success) problems.push(...lengthProblems(shape.data), ...victimProblems(shape.data), ...characterProblems(shape.data));
 
   if (await caseNumberExists(body.case?.case_number))
     problems.push({ level: "error", code: "CASE_NUMBER_EXISTS", message: `A case numbered ${body.case!.case_number} already exists.`, location: null, path: "case.case_number" });
 
-  return { ready: !problems.some((p) => p.level === "error"), problems };
+  const compared = shape.success ? compareCases(original, shape.data) : { changes: null, fingerprint: null };
+  return { ready: !problems.some((p) => p.level === "error"), problems, ...compared };
 }
+// the errors of the reader are decided from the original, above
+const withoutIssues = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) ? { ...x, issues: [] } : x);
 
 // ---------- preview ----------
-export async function previewCase(file: Buffer) {
+export async function previewCase(file: Buffer, adminId: bigint) {
   let extraction: Extraction;
   try {
     extraction = await extractCase(file);
@@ -182,28 +207,56 @@ export async function previewCase(file: Buffer) {
     if (err instanceof DocxReadError) throw new HttpError(400, err.message, err.code);
     throw err;
   }
-  return { extraction, ...(await problemsOf(extraction)) };
+  return { extraction, original: signOriginal(extraction, adminId), ...(await reviewCase(extraction, extraction)) };
+}
+
+// ---------- validate ----------
+export async function validateCase(sentOriginal: unknown, x: unknown, adminId: bigint): Promise<Review> {
+  return reviewCase(verifyOriginal(sentOriginal, adminId), x);
 }
 
 // ---------- commit ----------
 export interface CommitResult {
   caseId: bigint;
   counts: Record<string, number>;
-  notSaved: { what: string; reason: string }[];
+  /* what the file or the review says and the database does not have:
+       excluded    left out by the admin, who confirmed it in the review
+       not_stored  read and part of the case, but there is no place for it in the database */
+  notSaved: { kind: "excluded" | "not_stored"; what: string; reason: string; text: string | null; location: string | null }[];
 }
+export interface Approvals { fingerprint: string; items: string[] }
 
-export async function commitCase(body: unknown, userId: bigint): Promise<CommitResult> {
-  // ممنوع نثق بالـclient: نفس الفحص كامل كمان مرة
-  const { problems } = await problemsOf(body);
-  const errors = problems.filter((p) => p.level === "error");
+export async function commitCase(sent: { extraction: unknown; original?: unknown; approvals?: Approvals }, userId: bigint): Promise<CommitResult> {
+  const original = verifyOriginal(sent.original, userId);
+  // ممنوع نثق بالـclient: نفس الفحص كامل كمان مرة، والفروقات بتنحسب هون
+  const review = await reviewCase(original, sent.extraction);
+  const errors = review.problems.filter((p) => p.level === "error");
   if (errors.some((p) => p.code === "CASE_NUMBER_EXISTS"))
-    throw new HttpError(409, "A case with this number already exists", "CASE_NUMBER_EXISTS", { problems });
-  if (errors.length) throw new HttpError(422, "The case is not ready to be saved", "NOT_READY", { problems });
+    throw new HttpError(409, "A case with this number already exists", "CASE_NUMBER_EXISTS", { ...review });
+  if (errors.length || !review.changes) throw new HttpError(422, "The case is not ready to be saved", "NOT_READY", { ...review });
 
-  const x = importReadyExtractionSchema.parse(body);
+  // the confirmations are for exactly this case: the same fingerprint, every change that needs one, and nothing else
+  const given = new Set(sent.approvals?.items);
+  const missing = review.changes.filter((c) => c.approval && !given.has(c.id));
+  const known = new Set(review.changes.map((c) => c.id));
+  if (sent.approvals?.fingerprint !== review.fingerprint || missing.length || [...given].some((id) => !known.has(id)))
+    throw new HttpError(422, missing.length
+      ? `${missing.length} change${missing.length === 1 ? " is" : "s are"} not confirmed. Check Review changes, then save again.`
+      : "The case was changed after its changes were confirmed. Check Review changes, then save again.", "CHANGES_NOT_CONFIRMED", { ...review });
+
+  const x = importReadyExtractionSchema.parse(withoutIssues(sent.extraction));
+  const excluded = review.changes.filter((c) => c.kind === "lost" || c.kind === "removed" || (c.kind === "changed" && c.after === "—")).map((c): CommitResult["notSaved"][number] => ({
+    kind: "excluded", what: c.what, text: c.before, location: c.location,
+    reason: c.kind === "lost" ? `not read from the file (${c.reasons.map((r) => r.code).join(", ")}); left out by the admin in the review`
+      : `removed by the admin in the review${c.reasons.length ? ` (${c.reasons.map((r) => r.code).join(", ")})` : ""}`,
+  }));
   try {
     // كل الكتابة بوحدة: أي غلط → ولا إشي بينحفظ
-    return await prisma.$transaction((tx) => writeCase(tx, x, userId), { maxWait: 15_000, timeout: 60_000 });
+    const saved = await prisma.$transaction((tx) => writeCase(tx, x, userId), { maxWait: 15_000, timeout: 60_000 });
+    // "Evidence Not Connected" that names an unknown exhibit: the admin left it out above, and that is also why it has
+    // no clue. One item, one cause: listed once. (Only this list; what is compared and confirmed does not change.)
+    const leftOut = new Set(review.changes.filter((c) => c.kind === "lost" && c.location?.endsWith("> Evidence Not Connected")).map((c) => c.before));
+    return { ...saved, notSaved: [...excluded, ...saved.notSaved.filter((n) => !(n.what === NOT_CONNECTED && leftOut.has(n.text)))] };
   } catch (err) {
     if ((err as { code?: string }).code === "P2002")
       throw new HttpError(409, "A case with this number already exists", "CASE_NUMBER_EXISTS");
@@ -250,13 +303,17 @@ function timelineDates(incidentAt: string | null, timeline: GroundTruth["timelin
   });
 }
 
+const NOT_CONNECTED = "evidence not connected to the crime";
 async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, userId: bigint): Promise<CommitResult> {
-  // what the admin removed from the character sheets on purpose: never saved, never silent
-  const notSaved: CommitResult["notSaved"] = x.characters_rejected.map((r) => ({
-    what: `Character sheets: ${r.original.replace(/\s*\n\s*/g, " · ").slice(0, 300)}`,
-    reason: `removed by the admin in the review (${r.reasons.map((q) => q.code).join(", ")})`,
-  }));
   const g = x.ground_truth;
+  // read, but the database has no place for it: said to the admin, never silent
+  const notSaved: CommitResult["notSaved"] = [];
+  const notStored = (what: string, reason: string, text: string | null = null) => notSaved.push({ kind: "not_stored", what, reason, text, location: null });
+  const nameOf = (key: string) => x.persons.find((p) => p.key === key)?.name ?? key;
+  for (const c of g.culprits) if (c.charge || c.role)
+    notStored(`the role and charge of ${nameOf(c.person)}`, "the solution stores only who is charged", [c.role, c.charge].filter(Boolean).join(" — "));
+  for (const e of g.eliminated) notStored(`the elimination of ${nameOf(e.person)}`, "the solution does not store who was eliminated", e.reason || null);
+  for (const n of g.not_connected) if (!n.ref) notStored(NOT_CONNECTED, "it names no exhibit, statement or post, so it has no clue", n.text);
 
   // 1. القضية (draft)
   const { case_id: caseId } = await tx.cases.create({
@@ -430,7 +487,7 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
       ref.kind === "statement" ? { match_statement_id: statementId.get(ref.key)! } :
       ref.kind === "post" ? { match_clue_id: clueId.get(timelineClue[i]!)! } : null;
     if (!match) {
-      notSaved.push({ what: `timeline #${t.seq} "${t.event}"`, reason: `it is established by a ${ref.kind} (${ref.key}); only evidence, statements and posts can be matched` });
+      notStored(`timeline #${t.seq} "${t.event}"`, `it is established by a ${ref.kind} (${ref.key}); only evidence, statements and posts can be matched`);
       return;
     }
     timelineData.push({ case_id: caseId, seq: t.seq, title: t.event, occurred_at: date(when[i]), ...match });
@@ -442,8 +499,8 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
     const to = r.to.kind === "person" ? { to_person_id: pid(r.to.key) }
       : relationClue[i] ? { to_clue_id: clueId.get(relationClue[i]!)! } : null;
     if (!to) {
-      notSaved.push({ what: `relationship "${x.persons.find((p) => p.key === r.from)?.name} ${r.verb} ${r.to.kind === "object" ? r.to.name : ""}"`,
-                      reason: "the object has no evidence, so there is nothing to link it to" });
+      notStored(`relationship "${nameOf(r.from)} ${r.verb} ${r.to.kind === "object" ? r.to.name : ""}"`,
+                "the object has no evidence, so there is nothing to link it to");
       return;
     }
     relationshipData.push({ case_id: caseId, from_person_id: pid(r.from), relation_type: r.verb, ...to });

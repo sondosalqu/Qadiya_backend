@@ -1,21 +1,21 @@
 import type { Request, Response } from "express";
 import * as importService from "../services/case-import.service.js";
 import * as mediaService from "../services/case-media.service.js";
-import { caseIdParamSchema, extractionBodySchema, mediaSlotParamsSchema } from "../validators/admin-cases.validator.js";
+import { caseIdParamSchema, commitBodySchema, extractionBodySchema, mediaSlotParamsSchema } from "../validators/admin-cases.validator.js";
 
 export async function previewImport(req: Request, res: Response) {
-  const result = await importService.previewCase(req.file!.buffer);   // uploadDocx تأكد إنه في ملف
+  const result = await importService.previewCase(req.file!.buffer, res.locals.user.id);   // uploadDocx تأكد إنه في ملف
   res.json(result);
 }
 
 export async function validateImport(req: Request, res: Response) {
-  const { extraction } = extractionBodySchema.parse(req.body ?? {});
-  res.json(await importService.problemsOf(extraction));
+  const { extraction, original } = extractionBodySchema.parse(req.body ?? {});
+  res.json(await importService.validateCase(original, extraction, res.locals.user.id));
 }
 
 export async function commitImport(req: Request, res: Response) {
-  const { extraction } = extractionBodySchema.parse(req.body ?? {});
-  const result = await importService.commitCase(extraction, res.locals.user.id);
+  const body = commitBodySchema.parse(req.body ?? {});
+  const result = await importService.commitCase(body, res.locals.user.id);
   res.status(201).json(result);
 }
 

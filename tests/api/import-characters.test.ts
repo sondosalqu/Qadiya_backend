@@ -4,6 +4,7 @@ import request from "supertest";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
 import { makeCaseReachable, purgeTestCases } from "./fixtures.js";
+import { commitConfirmed } from "./import-helpers.js";
 import { signToken } from "../../src/utils/jwt.js";
 import { FAULTY, withCharacterSheets } from "../importer/faulty-characters.js";
 
@@ -22,14 +23,18 @@ const user = (role: "admin" | "investigator") => {
 };
 const userIds: bigint[] = [];
 let admin = "", player = "";
+let original: any;                                              // the signed original of the file under test
+let original0: any;
 let x0: any;                                                    // the example, as the preview read it
 
 const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
 const numbered = (n: string, change: (x: any) => void = () => {}) => {
+  original = original0;
   const x = structuredClone(x0); x.case.case_number = `${PREFIX}-${n}`; change(x); return x;
 };
 const post = (what: "validate" | "commit", extraction: unknown) =>
-  request(app).post(`/api/admin/cases/import/${what}`).set(auth(admin)).send({ extraction });
+  what === "commit" ? commitConfirmed(app, admin, original, extraction)
+    : request(app).post("/api/admin/cases/import/validate").set(auth(admin)).send({ original, extraction });
 const errorsOf = (r: any) => r.body.problems.filter((p: any) => p.level === "error").map((p: any) => p.code);
 const warningsOf = (r: any) => r.body.problems.filter((p: any) => p.level === "warning").map((p: any) => p.code);
 const saved = (caseId: string) => prisma.persons.findMany({
@@ -46,6 +51,7 @@ beforeAll(async () => {
   const r = await request(app).post("/api/admin/cases/import/preview").set(auth(admin)).attach("file", EXAMPLE, "example.docx");
   expect(r.status).toBe(200);
   x0 = r.body.extraction;
+  original = original0 = r.body.original;
 }, 60_000);
 
 afterAll(async () => {
@@ -92,8 +98,9 @@ describe("validate: voice, look and limits", () => {
 });
 
 describe("a Word file with mistakes in its character sheets", () => {
-  let f0: any, first: any;
+  let f0: any, first: any, originalF: any;
   const faulty = (n: string, change: (x: any) => void = () => {}) => {
+    original = originalF;
     const x = structuredClone(f0); x.case.case_number = `${PREFIX}-${n}`; change(x); return x;
   };
   const cases = () => prisma.cases.count({ where: { case_number: { startsWith: PREFIX } } });
@@ -103,7 +110,7 @@ describe("a Word file with mistakes in its character sheets", () => {
   beforeAll(async () => {
     const r = await request(app).post("/api/admin/cases/import/preview").set(auth(admin)).attach("file", await withCharacterSheets(FAULTY), "faulty.docx");
     expect(r.status).toBe(200);
-    first = r.body; f0 = r.body.extraction;
+    first = r.body; f0 = r.body.extraction; originalF = r.body.original;
   }, 60_000);
 
   it("the preview shows every mistake at its place; none of them is an issue that can be dismissed", () => {
@@ -163,7 +170,7 @@ describe("a Word file with mistakes in its character sheets", () => {
     expect(people.find((p) => p.code === "P-03")).toMatchObject({ personality_prompt: "Honest and shy.", voice_name: "Puck" });
     const gone = r.body.notSaved.filter((n: any) => n.reason.startsWith("removed by the admin"));
     expect(gone).toHaveLength(count - 3);
-    expect(gone.some((n: any) => n.what.includes("Nervous and quick to anger."))).toBe(true);
+    expect(gone.some((n: any) => n.text.includes("Nervous and quick to anger."))).toBe(true);
     expect(people.flatMap((p) => p.character_knowledge).some((k) => k.fact_text === "I wear size 43.")).toBe(false);
   });
 

@@ -5,6 +5,7 @@ import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
 import { signToken } from "../../src/utils/jwt.js";
 import { publishFixtures, purgeTestCases } from "./fixtures.js";
+import { commitConfirmed } from "./import-helpers.js";
 
 /* The victim cannot be interviewed or confronted by default (persons.is_interrogable = false), unless the
    admin allows it in the review; the victim still shows everywhere else (Case File, connections, Notebook,
@@ -18,12 +19,13 @@ const T = { timeout: 120_000 };
 let admin: string;
 let player: string;
 const users: bigint[] = [];
+let original: any;                                // … signed
 let base: any;                                    // QD-001 as read by preview
 const caseIds: Record<string, string> = {};
 const auth = (t: string) => ({ Authorization: `Bearer ${t}` });
 
 const commit = async (k: string, x: any) => {
-  const r = await request(app).post("/api/admin/cases/import/commit").set(auth(admin)).send({ extraction: { ...x, case: { ...x.case, case_number: NUM(k) } } });
+  const r = await commitConfirmed(app, admin, original, { ...x, case: { ...x.case, case_number: NUM(k) } });
   expect(r.status, JSON.stringify(r.body).slice(0, 400)).toBe(201);
   caseIds[k] = String(r.body.caseId);
   return BigInt(r.body.caseId);
@@ -31,7 +33,7 @@ const commit = async (k: string, x: any) => {
 const interrogable = async (caseId: bigint) => Object.fromEntries((await prisma.persons.findMany({
   where: { case_id: caseId }, select: { code: true, is_interrogable: true },
 })).map((p) => [p.code!, p.is_interrogable]));
-const validate = (x: any) => request(app).post("/api/admin/cases/import/validate").set(auth(admin)).send({ extraction: x });
+const validate = (x: any) => request(app).post("/api/admin/cases/import/validate").set(auth(admin)).send({ original, extraction: x });
 const victimWarnings = (r: { body: any }) => r.body.problems.filter((p: any) => p.code === "VICTIM_INTERROGABLE");
 
 beforeAll(async () => {
@@ -48,6 +50,7 @@ beforeAll(async () => {
     .attach("file", readFileSync("tests/importer/fixtures/QD-001_Police_Case_File.docx"), "QD-001.docx");
   expect(r.status).toBe(200);
   base = r.body.extraction;
+  original = r.body.original;
   expect(base.case.victim).toBeTruthy();
 }, 120_000);
 

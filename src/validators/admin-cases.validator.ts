@@ -6,6 +6,11 @@ export { caseIdParamSchema };
 // الـextraction نفسه بينفحص كامل بالـservice (importReadyExtractionSchema)، هون بس لازم يكون موجود
 export const extractionBodySchema = z.object({
   extraction: z.record(z.string(), z.unknown(), { error: "extraction is required" }),
+  original: z.unknown().optional(),                         // the signed original of the preview; checked by import-original.service
+});
+// the changes the admin confirmed, and the fingerprint of the case they were shown for
+export const commitBodySchema = extractionBodySchema.extend({
+  approvals: z.object({ fingerprint: z.string().max(100), items: z.array(z.string().max(100)).max(20_000) }).optional(),
 });
 
 // /:caseId/media/:target/:id

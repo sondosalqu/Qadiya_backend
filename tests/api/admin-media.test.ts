@@ -6,6 +6,8 @@ import sharp from "sharp";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
 import { publishFixtures, purgeTestCases } from "./fixtures.js";
+import { commitConfirmed } from "./import-helpers.js";
+import { signOriginal } from "../../src/services/import-original.service.js";
 import { signToken } from "../../src/utils/jwt.js";
 import { extractCase } from "../../src/importer/extract.js";
 import { storage, uploadDir } from "../../src/services/storage.service.js";
@@ -50,7 +52,7 @@ beforeAll(async () => {
   // QD-001 has scenes, image/video evidence and posts
   const x = await extractCase(readFileSync("tests/importer/fixtures/QD-001_Police_Case_File.docx"));
   const extraction = { ...x, case: { ...x.case, case_number: `TEST-MED-${RUN}` } };
-  const r = await request(app).post("/api/admin/cases/import/commit").set(auth(admin)).send({ extraction });
+  const r = await commitConfirmed(app, admin, signOriginal(x, userId), extraction);
   expect(r.status).toBe(201);
   caseId = r.body.caseId;
 }, 120_000);
