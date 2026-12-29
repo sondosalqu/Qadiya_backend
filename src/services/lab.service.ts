@@ -271,6 +271,92 @@ async function findSame(progressId: bigint, mode: Mode, a: Resolved, b: Resolved
   return rows.find((r) => modeOf(r) === mode) ?? null;
 }
 
+const NEAR_OVERLAP = 0.75;
+const NEAR_SECONDS = 0.5;
+
+type Side = { evidenceId: bigint | null; postId: bigint | null; time: number | null; box: Box };
+
+const num = (v: Prisma.Decimal | null) => (v === null ? null : v.toNumber());
+
+function sideOf(
+  evidenceId: bigint | null,
+  postId: bigint | null,
+  time: Prisma.Decimal | null,
+  x: Prisma.Decimal | null,
+  y: Prisma.Decimal | null,
+  w: Prisma.Decimal | null,
+  h: Prisma.Decimal | null,
+): Side {
+  const box = x !== null && y !== null && w !== null && h !== null ? { x: x.toNumber(), y: y.toNumber(), w: w.toNumber(), h: h.toNumber() } : FULL;
+  return { evidenceId, postId, time: num(time), box };
+}
+
+function close(r: Resolved, s: Side) {
+  if (r.evidenceId !== s.evidenceId || r.postId !== s.postId) return false;
+  if ((r.time === null) !== (s.time === null)) return false;
+  if (r.time !== null && s.time !== null && Math.abs(r.time - s.time) > NEAR_SECONDS) return false;
+  if (isFull(r.box) && isFull(s.box)) return true;
+  return iou(r.box, s.box) >= NEAR_OVERLAP;
+}
+
+const sideKey = (s: Side) => [s.evidenceId ?? "", s.postId ?? "", s.time ?? "", s.box.x, s.box.y, s.box.w, s.box.h].join(",");
+
+async function findNear(progressId: bigint, mode: Mode, a: Resolved, b: Resolved) {
+  const pair = (x: Resolved, y: Resolved) => ({
+    a_evidence_id: x.evidenceId,
+    a_post_id: x.postId,
+    b_evidence_id: y.evidenceId,
+    b_post_id: y.postId,
+  });
+  const rows = await prisma.lab_comparisons.findMany({
+    where: { progress_id: progressId, OR: mode === "match" ? [pair(a, b), pair(b, a)] : [pair(a, b)] },
+    select: {
+      a_evidence_id: true,
+      a_post_id: true,
+      a_frame_time_sec: true,
+      a_x: true,
+      a_y: true,
+      a_w: true,
+      a_h: true,
+      b_evidence_id: true,
+      b_post_id: true,
+      b_frame_time_sec: true,
+      b_x: true,
+      b_y: true,
+      b_w: true,
+      b_h: true,
+      a_adjustments: true,
+    },
+    orderBy: { created_at: "desc" },
+    take: 50,
+  });
+
+  for (const row of rows) {
+    if (modeOf(row) !== mode) continue;
+    const ra = sideOf(row.a_evidence_id, row.a_post_id, row.a_frame_time_sec, row.a_x, row.a_y, row.a_w, row.a_h);
+    const rb = sideOf(row.b_evidence_id, row.b_post_id, row.b_frame_time_sec, row.b_x, row.b_y, row.b_w, row.b_h);
+    let flipped: boolean | null = null;
+    if (close(a, ra) && close(b, rb)) flipped = false;
+    else if (mode === "match" && close(a, rb) && close(b, ra)) flipped = true;
+    if (flipped === null) continue;
+    const hash = createHash("sha1").update(`${mode}|${sideKey(ra)}|${sideKey(rb)}`).digest("hex").slice(0, 32);
+    if (await previousRun(progressId, `visual_comparison:${hash}`)) return { a: ra, b: rb, flipped };
+  }
+  return null;
+}
+
+async function snapTo(scope: PlayerScope, src: LabSource, side: Side) {
+  const r = await resolveSource(scope, {
+    kind: src.kind,
+    id: src.id,
+    ...(side.time !== null ? { time: side.time } : {}),
+    ...(isFull(side.box) ? {} : { box: side.box }),
+  } as LabSource);
+  r.time = side.time;
+  r.box = side.box;
+  return r;
+}
+
 async function requirePoints(scope: PlayerScope) {
   const p = await prisma.case_progress.findUnique({
     where: { progress_id: scope.progressId },
@@ -286,10 +372,18 @@ const inFlight = new Set<string>();
 
 export async function compare(userId: bigint, caseId: bigint, body: CompareBody) {
   const scope = await requirePlayerProgress(userId, caseId);
-  const [a, b] = await Promise.all([resolveSource(scope, body.a), resolveSource(scope, body.b)]);
+  let [a, b] = await Promise.all([resolveSource(scope, body.a), resolveSource(scope, body.b)]);
 
   const sameVideo = a.videoKey !== null && a.evidenceId === b.evidenceId;
   const mode: Mode = body.mode ?? (sameVideo ? "change" : "match");
+
+  const near = await findNear(scope.progressId, mode, a, b);
+  const flipped = near?.flipped ?? false;
+  if (near) {
+    const [srcA, srcB] = flipped ? [body.b, body.a] : [body.a, body.b];
+    [a, b] = await Promise.all([snapTo(scope, srcA, near.a), snapTo(scope, srcB, near.b)]);
+  }
+
   if (sameVideo && a.time === b.time) {
     throw new HttpError(422, "Pick two different moments of the video", "SAME_MOMENT");
   }
@@ -367,6 +461,8 @@ export async function compare(userId: bigint, caseId: bigint, body: CompareBody)
     }
 
     const cost = before ? 0 : await costOf(caseId);
+    const viewA = sourceView(a, aKey);
+    const viewB = sourceView(b, bKey);
     return {
       comparison_id: saved.row.comparison_id.toString(),
       mode,
@@ -377,13 +473,14 @@ export async function compare(userId: bigint, caseId: bigint, body: CompareBody)
       differences: result.differences,
       changes: result.changes,
       overlay_url: toPublicUrl(overlayKey),
-      a: sourceView(a, aKey),
-      b: sourceView(b, bKey),
+      a: flipped ? viewB : viewA,
+      b: flipped ? viewA : viewB,
       time_gap_sec: a.time !== null && b.time !== null ? Math.abs(b.time - a.time) : null,
       cost_charged: cost,
       points_remaining: saved.points,
       notifications: saved.notifications,
       already_paid: !!before,
+      clue_found: !!rule,
     };
   } finally {
     inFlight.delete(lock);
