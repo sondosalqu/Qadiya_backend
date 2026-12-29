@@ -118,3 +118,16 @@ Development without the key: allowed, with a warning; signed links are OFF and o
   nothing else has to change. Keep the random UUID names.
 - [ ] **Bulk upload memory.** `POST /media/bulk` keeps the files in memory (up to 60 files, 50 MB each).
   With cloud storage, stream or limit the total size of one request.
+
+## Draft reopen (a saved case, opened again)
+
+- `GET /api/admin/cases` lists the drafts; `/:caseId/case-file` is the saved Case File (Parts A and B) and
+  `/:caseId/solution` is Part C on its own. Read only, admins only, `no-store`. The web page is `#admin-case/<id>/<tab>`.
+- What the import listed as NOT SAVED is not in the database, so it cannot be shown again.
+- The same Word file again: a taken number is refused with the saved case in `existing`; changing the number of a file
+  whose own number is saved must be confirmed; the same title is only a warning.
+- **Regions are not protected when two admins edit the same case.** `saveRegions` replaces the whole list of one image,
+  without `withDraftCase` and without a version. It needs a change in `admin-regions.service.ts` and
+  `AdminRegionsPage.tsx` (Mayar). "Last saved" in the list does not move with regions for the same reason.
+- `RegionsTab.tsx` knows about unsaved regions from the editor's own "Save regions" button (a web test checks its form).
+  When the editor can report it (e.g. an `onDirtyChange` prop), use that instead.
