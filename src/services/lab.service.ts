@@ -188,6 +188,19 @@ function hits(region: RuleRegion, o: Origin) {
   return iou(o.box, r) >= region.min_overlap.toNumber();
 }
 
+const MIN_CHANGE_IN_REGION = 0.3;
+
+function changeInside(region: RuleRegion, side: Resolved, result: CompareResult) {
+  const r = { x: region.x.toNumber(), y: region.y.toNumber(), w: region.w.toNumber(), h: region.h.toNumber() };
+  return result.changes.some((c) => {
+    const box = inside(side.origin.box, c);
+    const ix = Math.max(0, Math.min(box.x + box.w, r.x + r.w) - Math.max(box.x, r.x));
+    const iy = Math.max(0, Math.min(box.y + box.h, r.y + r.h) - Math.max(box.y, r.y));
+    const area = box.w * box.h;
+    return area > 0 && (ix * iy) / area >= MIN_CHANGE_IN_REGION;
+  });
+}
+
 async function findRule(caseId: bigint, mode: Mode, a: Resolved, b: Resolved, result: CompareResult) {
   const regionSelect = {
     region_id: true,
@@ -215,10 +228,13 @@ async function findRule(caseId: bigint, mode: Mode, a: Resolved, b: Resolved, re
   for (const rule of rules) {
     const ra = rule.image_regions_comparison_rules_region_a_idToimage_regions;
     const rb = rule.image_regions_comparison_rules_region_b_idToimage_regions;
-    const placed = (hits(ra, a.origin) && hits(rb, b.origin)) || (hits(ra, b.origin) && hits(rb, a.origin));
-    if (!placed) continue;
+    const straight = hits(ra, a.origin) && hits(rb, b.origin);
+    const swapped = !straight && hits(ra, b.origin) && hits(rb, a.origin);
+    if (!straight && !swapped) continue;
     const passed =
-      mode === "change" ? result.changes.length > 0 : result.similarity >= rule.min_similarity.toNumber();
+      mode === "change"
+        ? changeInside(straight ? rb : ra, b, result)
+        : result.similarity >= rule.min_similarity.toNumber();
     if (passed) return rule;
   }
   return null;
