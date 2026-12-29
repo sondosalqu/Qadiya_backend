@@ -12,6 +12,7 @@ import { textRank } from "./util/summarize.js";
 import { dayOf } from "./util/dates.js";
 import { readFields, findTable, cellOf } from "./util/fields.js";
 import { extractionSchema, type Extraction } from "./schema.js";
+import { MISSING } from "./issue-policy.js";
 
 /* =====================================================================
    THE ALGORITHM — one call:   .docx  →  extraction (JSON, schema-valid)
@@ -23,7 +24,9 @@ import { extractionSchema, type Extraction } from "./schema.js";
    decided by importReadyExtractionSchema (errors, unclassified, keys).
    ===================================================================== */
 
-const MISSING = "(missing)";
+// The version of the reader and of the extraction it makes. A review of an older one cannot be saved (the
+// original is signed with it, see import-original.ts): change it with every change to what the reader produces.
+export const EXTRACTION_VERSION = "2026-12-29";
 
 function narrativeOf(d: DocSection | undefined): string | null {
   if (!d) return null;

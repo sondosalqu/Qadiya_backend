@@ -80,7 +80,7 @@ export const documentSchema = z.object({
 
 export const personSchema = z.object({
   key: personKey,                                  // from the file ("Ref." column) or generated in order of appearance
-  name: z.string().trim().min(2),
+  name: z.string().trim().min(2, "A person's name needs at least 2 characters"),
   aliases: z.array(z.string()),                    // "O. Khatib", "Khatib", "Mr. Rami" ...
   role: z.enum(["victim", "suspect", "witness", "related"]),
   status_label: z.string().nullable(),
@@ -304,6 +304,7 @@ export const issueSchema = z.object({
   code: z.string(),                                // MISSING_PART_C, UNKNOWN_PERSON, BAD_DATE ...
   message: z.string(),
   location: z.string().nullable(),
+  original: z.string().optional(),                 // the text of the file that is NOT in this extraction because of it
 });
 
 export const unclassifiedSchema = z.object({

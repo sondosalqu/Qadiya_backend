@@ -1,6 +1,6 @@
 import type { Block } from "../read-docx.js";
 import { STATEMENT_TITLE, type DocKind, type DocSection, type SplitIssue, type SplitResult } from "../split.js";
-import { readFields, headerFields, withoutHeader, field, findTable, cellOf } from "../util/fields.js";
+import { readFields, headerFields, withoutHeader, field, findTable, cellOf, writtenOf } from "../util/fields.js";
 import { parseDate, dayOf, type DateContext } from "../util/dates.js";
 import type { NameResolver } from "../util/names.js";
 import { docRef } from "./persons.js";
@@ -85,7 +85,7 @@ export function parseDocuments(split: SplitResult, resolver: NameResolver, base:
     const who = name ? resolver.resolve(name) : null;
     if (!who?.key) {
       issues.push({ level: "error", code: "UNKNOWN_STATEMENT_PERSON",
-        message: `The statement "${u.title}" belongs to "${name ?? "?"}", who is not a known person.`, location: loc(u.d, u.title) });
+        message: `The statement "${u.title}" belongs to "${name ?? "?"}", who is not a known person.`, location: loc(u.d, u.title), original: [u.title, writtenOf(u.blocks)].join("\n") });
       continue;
     }
     const refKey = ref ? /-?(S\d{2,})$/i.exec(ref)?.[1]?.toUpperCase() ?? null : null;
@@ -103,7 +103,7 @@ export function parseDocuments(split: SplitResult, resolver: NameResolver, base:
     const format = questions >= 2 || (questions >= 1 && qaLines.length === spoken.length) ? "qa" : "narrative";
     const text = (format === "qa" ? qaLines : spoken.map(unquote)).join("\n").trim();
     if (!text) {
-      issues.push({ level: "warning", code: "EMPTY_STATEMENT", message: `The statement "${u.title}" has no text.`, location: loc(u.d, u.title) });
+      issues.push({ level: "warning", code: "EMPTY_STATEMENT", message: `The statement "${u.title}" has no text.`, location: loc(u.d, u.title), original: [u.title, writtenOf(u.blocks)].join("\n") });
       continue;
     }
 
@@ -144,7 +144,8 @@ export function parseDocuments(split: SplitResult, resolver: NameResolver, base:
       text: { words: ["Observation", "Observations", "Description", "Note", "Notes"], required: true },
       officer: { words: ["Officer", "By", "Logged By", "Source"] },
     });
-    if (!t) { issues.push({ level: "warning", code: "NO_OBSERVATIONS_TABLE", message: "The observations log has no table.", location: loc(d) }); continue; }
+    if (!t) { issues.push({ level: "warning", code: "NO_OBSERVATIONS_TABLE", message: "The observations log has no table.", location: loc(d),
+      original: writtenOf([...d.head, ...d.subsections.flatMap((s) => s.blocks)]) || d.title }); continue; }
     for (const row of t.rows) {
       const description = cellOf(row, t.col.text);
       if (!description) continue;
@@ -161,10 +162,14 @@ export function parseDocuments(split: SplitResult, resolver: NameResolver, base:
   for (const d of docs.filter((x) => x.kind === "social_review")) {
     for (const s of d.subsections) {
       const m = /^post by\s*:?\s*(.+)$/i.exec(s.title);
-      if (!m) continue;
+      if (!m) {
+        if (s.blocks.length) issues.push({ level: "error", code: "POST_NOT_READ", location: loc(d, s.title), original: [s.title, writtenOf(s.blocks)].join("\n"),
+          message: `"${s.title}" is not read: the title of a post is "Post by: Full Name".` });
+        continue;
+      }
       const who = resolver.resolve(m[1].trim());
       if (!who.key) {
-        issues.push({ level: "error", code: "UNKNOWN_POST_AUTHOR", message: `The author of "${s.title}" is not a known person.`, location: loc(d, s.title) });
+        issues.push({ level: "error", code: "UNKNOWN_POST_AUTHOR", message: `The author of "${s.title}" is not a known person.`, location: loc(d, s.title), original: [s.title, writtenOf(s.blocks)].join("\n") });
         continue;
       }
       const f = readFields(s.blocks);
@@ -177,7 +182,7 @@ export function parseDocuments(split: SplitResult, resolver: NameResolver, base:
         const r = resolver.resolve(name);
         if (r.key && r.confidence >= 0.8) { if (!tagged.includes(r.key)) tagged.push(r.key); }
         else if (/^[A-Z][a-z]+(\s[A-Z][a-z'-]+)+$/.test(name))
-          issues.push({ level: "warning", code: "UNRESOLVED_TAG", message: `"${name}" is tagged but is not a known person.`, location: loc(d, s.title) });
+          issues.push({ level: "warning", code: "UNRESOLVED_TAG", message: `"${name}" is tagged but is not a known person.`, location: loc(d, s.title), original: name });
       }
       posts.push({
         key: `POST-${String(posts.length + 1).padStart(2, "0")}`, author: who.key,

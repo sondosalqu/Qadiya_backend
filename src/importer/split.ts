@@ -56,6 +56,7 @@ export interface SplitIssue {
   code: string;
   message: string;
   location: string | null;
+  original?: string;             // what was written, when it is not in the extraction (see issue-policy.ts)
 }
 
 // a PART marker that only divides the file ("PART B — SUPPLEMENTARY DOCUMENTS")

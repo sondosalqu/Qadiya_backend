@@ -155,7 +155,7 @@ export function parseCharacters(sections: CharacterSheetsSection[], known: Known
   const characters: CharacterSheet[] = [];
   const rejected: RejectedCharacter[] = [];
   const issues: SplitIssue[] = [];
-  const ignored = (message: string, location: string) => issues.push({ level: "warning", code: "CHARACTER_TEXT_IGNORED", message, location });
+  const ignored = (message: string, location: string, original: string) => issues.push({ level: "warning", code: "CHARACTER_TEXT_IGNORED", message, location, original });
 
   for (const s of misplaced)
     rejected.push({ kind: "block", person: null, removed: false, source: s.location, title: "Character Sheets outside Part C",
@@ -168,7 +168,7 @@ export function parseCharacters(sections: CharacterSheetsSection[], known: Known
       rejectSheet("", section.intro, section.location, sheetText("", section.intro),
         { code: "CHARACTER_WITHOUT_NAME", message: "A table is written before the first title \"Character: Full Name\"." });
     else for (const b of section.intro)
-      if (b.kind !== "table" && b.text.trim()) ignored(`"${b.text.slice(0, 60)}" is not part of a character sheet; it was not saved.`, section.location);
+      if (b.kind !== "table" && b.text.trim()) ignored(`"${b.text.slice(0, 60)}" is not part of a character sheet; it was not saved.`, section.location, b.text);
 
     for (const sub of section.sheets) {
       const where = `${section.location} > ${sub.title}`;
@@ -209,7 +209,7 @@ export function parseCharacters(sections: CharacterSheetsSection[], known: Known
     const look: Record<string, string | boolean> = {};
     for (const b of blocks) {
       if (b.kind !== "table") {
-        if (b.text.trim()) ignored(`"${b.text.slice(0, 60)}" is outside the tables of the sheet; it was not saved.`, where);
+        if (b.text.trim()) ignored(`"${b.text.slice(0, 60)}" is outside the tables of the sheet; it was not saved.`, where, b.text);
         continue;
       }
       if (isFactsTable(b)) { readFacts(sheet, inner, person, b.rows, where); continue; }
@@ -282,7 +282,7 @@ export function parseCharacters(sections: CharacterSheetsSection[], known: Known
       else {
         sheet.facts.push({ fact, disclosure: disclosure!, truthful: truthful!, revealed_by });
         const extra = row.filter((c, i) => !used.has(i) && clean(c));     // a column of the author's own, e.g. "Notes"
-        if (extra.length) ignored(`Fact ${label}: "${extra.join(" | ").slice(0, 60)}" is in a column the sheet does not have; it was not saved.`, where);
+        if (extra.length) ignored(`Fact ${label}: "${extra.join(" | ").slice(0, 60)}" is in a column the sheet does not have; it was not saved.`, where, row.join(" | "));
       }
     });
   }

@@ -103,11 +103,11 @@ export function parseEvidence(split: SplitResult, year: number | null): Evidence
   const docs = split.documents.filter((d) => d.part !== "C");
   const loc = (d: DocSection, s?: string) => (s ? `${d.no ?? d.title} > ${s}` : d.no ?? d.title);
 
-  const create = (e: EvidenceOut, where: string) => {
+  const create = (e: EvidenceOut, where: string, written: string) => {
     const old = evidence.get(e.key);
     if (old) {
       issues.push({ level: "error", code: "DUPLICATE_EVIDENCE_CODE",
-        message: `${e.key} is registered twice ("${old.title}" and "${e.title}").`, location: where });
+        message: `${e.key} is registered twice ("${old.title}" and "${e.title}"); only the first one is read.`, location: where, original: written });
       return;
     }
     evidence.set(e.key, e);
@@ -138,7 +138,13 @@ export function parseEvidence(split: SplitResult, year: number | null): Evidence
       for (const row of t.rows) {
         const key = normCode(cellOf(row, t.col.code) ?? "", true);      // in this column "3" means E-03
         const title = cellOf(row, t.col.desc);
-        if (!key || !title) continue;
+        if (!key || !title) {
+          // in the register every row is an exhibit; in other documents such a row is part of the report's text
+          if (d.kind === "exhibit_register" && row.some((c) => /[\p{L}\p{N}]/u.test(c)))
+            issues.push({ level: "error", code: "EXHIBIT_ROW_INCOMPLETE",
+              message: `A row of the exhibit register has no ${key ? "description" : "exhibit code"}, so it is not read.`, location: loc(d), original: row.join(" | ") });
+          continue;
+        }
         const mt = mediaTypeOf(cellOf(row, t.col.type), title);
         const when = parseDate(cellOf(row, t.col.collected), ctx);
         if (!mt.sure)
@@ -153,7 +159,7 @@ export function parseEvidence(split: SplitResult, year: number | null): Evidence
           collected_location: cellOf(row, t.col.location) ?? (foundIn ? null : insideCell), found_in: foundIn,
           description_parts: [], associated_person: null, expected_file: null,
           hidden: d.part === "B", source: docRef(d), confidence: mt.sure ? 1 : 0.8,
-        }, loc(d));
+        }, loc(d), row.join(" | "));
       }
     }
   }
@@ -178,7 +184,7 @@ export function parseEvidence(split: SplitResult, year: number | null): Evidence
         key, title, media_type: mediaTypeOf(cells[typeIdx], title).type, description: null, collected_at: when?.iso ?? null,
         collected_location: rest.slice(1).join(", ") || null, found_in: null, description_parts: [], associated_person: null, expected_file: null,
         hidden: d.part === "B", source: docRef(d), confidence: 0.9,
-      }, loc(d));
+      }, loc(d), cells.join(" — "));
     }
   }
 
@@ -197,7 +203,7 @@ export function parseEvidence(split: SplitResult, year: number | null): Evidence
         const mt = mediaTypeOf(null, `${title} ${d.kind}`);
         create({ key, title, media_type: d.kind === "digital_report" ? "digital" : mt.type, description: null,
                  collected_at: null, collected_location: null, found_in: null, description_parts: [], associated_person: null, expected_file: null,
-                 hidden: d.part === "B", source: docRef(d), confidence: 0.8 }, loc(d));
+                 hidden: d.part === "B", source: docRef(d), confidence: 0.8 }, loc(d), body);
       }
       enrich(key, body, d);
     }
@@ -217,7 +223,7 @@ export function parseEvidence(split: SplitResult, year: number | null): Evidence
             message: `${key}: neither a type nor a type word in "${title}"; "${mt.type}" was guessed from its document "${d.title}".`, location: loc(d, s.title) });
         create({ key, title, media_type: mt.type, description: null, collected_at: null, collected_location: null, found_in: null,
                  description_parts: [], associated_person: null, expected_file: null, hidden: d.part === "B", source: docRef(d), confidence: 0.8 },
-               loc(d, s.title));
+               loc(d, s.title), s.title);
       }
       enrich(key, [title, ...s.blocks.filter((b) => !isPhoto(b)).map(blockText)].join("\n"), d);
     }

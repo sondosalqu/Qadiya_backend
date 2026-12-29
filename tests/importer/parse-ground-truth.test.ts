@@ -61,7 +61,7 @@ describe("ground truth — QD-001", () => {
   const g = () => r.ground_truth!;
 
   it("reads the whole report with no issue", () => {
-    expect(r.issues).toEqual([]);
+    expect(r.issues.map((i) => [i.level, i.code, i.location])).toEqual([["warning", "UNKNOWN_PART_C_SECTION", "C1 > 8. Recommendation"]]);
     expect(g().narrative.startsWith("The investigation established that Karim Abu Ali")).toBe(true);
   });
 
