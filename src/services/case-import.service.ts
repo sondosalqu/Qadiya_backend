@@ -29,6 +29,7 @@ export interface Problem {
   location: string | null;         // مكانها بملف الورد ("A6 > Post by: X")
   path: string | null;             // مكانها بالـJSON ("persons.2.name")
   fix_in_word?: true;              // ما بتتصلّح بالمراجعة: لازم ملف Word مصحّح
+  existing?: SavedCase;            // the case that is already in the database
 }
 
 type Tx = Prisma.TransactionClient;
@@ -144,9 +145,36 @@ function rejectedProblems(list: unknown): Problem[] {
   });
 }
 
-async function caseNumberExists(caseNumber: unknown): Promise<boolean> {
-  if (typeof caseNumber !== "string" || !caseNumber) return false;
-  return !!(await prisma.cases.findUnique({ where: { case_number: caseNumber }, select: { case_id: true } }));
+// ---------- is this case saved already? ----------
+export interface SavedCase { case_id: string; case_number: string; title: string; publish_status: string }
+const text = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+const described = (c: SavedCase) => `${c.publish_status === "draft" ? "saved as a draft" : c.publish_status} ("${c.title}")`;
+
+/* The same Word file again must never quietly become a second case:
+     - its number (as edited) is taken                      → error, nothing can be saved
+     - the number in the file is taken and was changed here → that change must be confirmed (Review changes)
+     - another case has the same title                      → warning */
+async function savedCases(original: Extraction, edited: Partial<Extraction>, changes: Change[] | null): Promise<Problem[]> {
+  const number = text(edited.case?.case_number), fileNumber = text(original.case.case_number);
+  const titles = [...new Set([text(edited.case?.title), text(original.case.title)].filter((t) => t !== null))];
+  const found = (await prisma.cases.findMany({
+    where: { OR: [{ case_number: { in: [number, fileNumber].filter((n) => n !== null) } }, ...titles.map((t) => ({ title: { equals: t, mode: "insensitive" as const } }))] },
+    orderBy: { case_id: "asc" }, select: { case_id: true, case_number: true, title: true, publish_status: true },
+  })).map((c): SavedCase => ({ ...c, case_id: String(c.case_id) }));
+
+  const at = { location: null, path: "case.case_number" };
+  const taken = found.find((c) => c.case_number === number);
+  if (taken) return [{ level: "error", code: "CASE_NUMBER_EXISTS", ...at, existing: taken, message: `A case numbered ${number} already exists: ${described(taken)}.` }];
+
+  const source = found.find((c) => c.case_number === fileNumber);
+  if (source) {
+    const message = `The number in the Word file, ${fileNumber}, is already ${described(source)}. Saving this one makes a second, separate case.`;
+    const change = changes?.find((c) => c.path === at.path);
+    if (change) { change.approval = true; change.reasons = [...change.reasons, { code: "FILE_NUMBER_EXISTS", message }]; }
+    return [{ level: "warning", code: "FILE_NUMBER_EXISTS", ...at, existing: source, message }];
+  }
+  return found.slice(0, 1).map((c) => ({ level: "warning", code: "SAME_TITLE_EXISTS", ...at, path: "case.title", existing: c,
+    message: `Another case has the same title: ${c.case_number}, ${described(c)}. Check that this is not the same case again.` }));
 }
 
 export interface Review {
@@ -189,10 +217,8 @@ export async function reviewCase(original: Extraction, x: unknown): Promise<Revi
 
   if (shape.success) problems.push(...lengthProblems(shape.data), ...victimProblems(shape.data), ...characterProblems(shape.data));
 
-  if (await caseNumberExists(body.case?.case_number))
-    problems.push({ level: "error", code: "CASE_NUMBER_EXISTS", message: `A case numbered ${body.case!.case_number} already exists.`, location: null, path: "case.case_number" });
-
   const compared = shape.success ? compareCases(original, shape.data) : { changes: null, fingerprint: null };
+  problems.push(...(await savedCases(original, body, compared.changes)));
   return { ready: !problems.some((p) => p.level === "error"), problems, ...compared };
 }
 // the errors of the reader are decided from the original, above
@@ -259,7 +285,8 @@ export async function commitCase(sent: { extraction: unknown; original?: unknown
     return { ...saved, notSaved: [...excluded, ...saved.notSaved.filter((n) => !(n.what === NOT_CONNECTED && leftOut.has(n.text)))] };
   } catch (err) {
     if ((err as { code?: string }).code === "P2002")
-      throw new HttpError(409, "A case with this number already exists", "CASE_NUMBER_EXISTS");
+      // someone saved it a moment ago: the new review says which case it is
+      throw new HttpError(409, "A case with this number already exists", "CASE_NUMBER_EXISTS", { ...(await reviewCase(original, sent.extraction)) });
     throw err;
   }
 }

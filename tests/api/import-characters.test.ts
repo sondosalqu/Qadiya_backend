@@ -36,7 +36,9 @@ const post = (what: "validate" | "commit", extraction: unknown) =>
   what === "commit" ? commitConfirmed(app, admin, original, extraction)
     : request(app).post("/api/admin/cases/import/validate").set(auth(admin)).send({ original, extraction });
 const errorsOf = (r: any) => r.body.problems.filter((p: any) => p.level === "error").map((p: any) => p.code);
-const warningsOf = (r: any) => r.body.problems.filter((p: any) => p.level === "warning").map((p: any) => p.code);
+// the cases of the other tests have the same title at the same time (SAME_TITLE_EXISTS, see draft-reopen.test.ts)
+const problemsOf = (r: any) => r.body.problems.filter((p: any) => p.code !== "SAME_TITLE_EXISTS");
+const warningsOf = (r: any) => problemsOf(r).filter((p: any) => p.level === "warning").map((p: any) => p.code);
 const saved = (caseId: string) => prisma.persons.findMany({
   where: { case_id: BigInt(caseId) }, orderBy: { display_order: "asc" },
   select: { person_id: true, code: true, personality_prompt: true, speaking_style: true, voice_name: true, appearance: true, is_interrogable: true,
@@ -63,7 +65,7 @@ describe("validate: voice, look and limits", () => {
   it("the example is ready, with no problem about its characters", T, async () => {
     const r = await post("validate", numbered("V"));
     expect(r.body.ready).toBe(true);
-    expect(r.body.problems).toEqual([]);
+    expect(problemsOf(r)).toEqual([]);
   });
 
   it("no voice is a warning, on an existing sheet only; an unknown voice is an error", T, async () => {
@@ -217,7 +219,7 @@ describe("a Lie told When Confronted", () => {
   it("is a warning at the fact, and does not stop the import", T, async () => {
     const r = await post("validate", numbered("LIE", (x) => { x.characters[0].facts[1].truthful = false; }));
     expect(r.body.ready).toBe(true);
-    expect(r.body.problems).toEqual([expect.objectContaining({ level: "warning", code: "LIE_WHEN_CONFRONTED", path: "characters.0.facts.1.truthful" })]);
+    expect(problemsOf(r)).toEqual([expect.objectContaining({ level: "warning", code: "LIE_WHEN_CONFRONTED", path: "characters.0.facts.1.truthful" })]);
   });
 });
 
