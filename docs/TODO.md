@@ -90,6 +90,20 @@ Development without the key: allowed, with a warning; signed links are OFF and o
   case-sensitive disk (Linux), two files that differ only by case would share one decision; uploads get
   lower-case UUID names, so keep it that way (and use cloud storage, see "Before the deploy").
 
+## Import Review (signed original, Review changes)
+
+- The preview signs what the reader made (`import-original.service.ts`; key derived from `FILE_URL_SECRET`). Validate and
+  commit compare the edited case with it (`importer/changes.ts`); each change that matters is confirmed on its own, and
+  what can be done about each reading error is in `importer/issue-policy.ts` (an error that is not listed there blocks).
+- **Backend and web go out together.** An older web sends no signed original, so its imports are refused (422 `ORIGINAL_REQUIRED`).
+- **Intended difference: QD-001 now has a warning.** `QD-001_Police_Case_File.docx` has a section "8. Recommendation" in
+  Part C. The reader has no place for it and used to drop it without a word. It is now `UNKNOWN_PART_C_SECTION`
+  (`C1 > 8. Recommendation`): the text is shown and the admin confirms that the case is saved without it. It is a warning,
+  so it does not block, and the rest of the extraction is the same as before (`tests/importer/old-files.test.ts`).
+  The QD-001 already in the database is not touched.
+- Known limit: who confirmed what is not stored (it needs a table, so a migration).
+- Known limit: text typed on the divider pages of Parts A and B is still not reported.
+
 ## Before the hand-in
 
 - [x] **Hidden files must come from an endpoint that checks access, not from the open `/uploads`.**
