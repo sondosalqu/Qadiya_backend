@@ -137,9 +137,16 @@ async function resolveEvidence(scope: PlayerScope, src: LabSource, box: Box): Pr
   return { evidenceId: row.evidence_id, postId: null, title, imageKey: row.file_url, videoKey: null, time: null, box, origin };
 }
 
-function resolveSource(scope: PlayerScope, src: LabSource) {
-  const box = src.box ? cleanSelection(src.box) : FULL;
-  return src.kind === "post" ? resolvePost(scope, src, box) : resolveEvidence(scope, src, box);
+const r5 = (v: number) => Math.round(v * 1e5) / 1e5;
+
+async function resolveSource(scope: PlayerScope, src: LabSource) {
+  const raw = src.box ? cleanSelection(src.box) : FULL;
+  const box = { x: r5(raw.x), y: r5(raw.y), w: r5(raw.w), h: r5(raw.h) };
+  if (box.x + box.w > 1) box.w = r5(1 - box.x);
+  if (box.y + box.h > 1) box.h = r5(1 - box.y);
+  const r = src.kind === "post" ? await resolvePost(scope, src, box) : await resolveEvidence(scope, src, box);
+  if (r.time !== null) r.time = Math.round(r.time * 1000) / 1000;
+  return r;
 }
 
 async function cropOf(r: Resolved) {
@@ -234,8 +241,34 @@ async function spend(db: Db, progressId: bigint, key: string, description: strin
 async function previousRun(progressId: bigint, key: string) {
   return prisma.progress_activity.findUnique({
     where: { progress_id_idempotency_key: { progress_id: progressId, idempotency_key: key } },
-    select: { ref_comparison_id: true },
+    select: { idempotency_key: true },
   });
+}
+
+async function findSame(progressId: bigint, mode: Mode, a: Resolved, b: Resolved) {
+  const rows = await prisma.lab_comparisons.findMany({
+    where: {
+      progress_id: progressId,
+      a_evidence_id: a.evidenceId,
+      a_post_id: a.postId,
+      a_frame_time_sec: a.time,
+      a_x: a.box.x,
+      a_y: a.box.y,
+      a_w: a.box.w,
+      a_h: a.box.h,
+      b_evidence_id: b.evidenceId,
+      b_post_id: b.postId,
+      b_frame_time_sec: b.time,
+      b_x: b.box.x,
+      b_y: b.box.y,
+      b_w: b.box.w,
+      b_h: b.box.h,
+    },
+    select: { comparison_id: true, a_crop_url: true, b_crop_url: true, a_adjustments: true },
+    orderBy: { created_at: "desc" },
+    take: 5,
+  });
+  return rows.find((r) => modeOf(r) === mode) ?? null;
 }
 
 async function requirePoints(scope: PlayerScope) {
@@ -276,12 +309,7 @@ export async function compare(userId: bigint, caseId: bigint, body: CompareBody)
     const rule = await findRule(caseId, mode, a, b, result);
 
     const files: string[] = [];
-    const reuse = before?.ref_comparison_id
-      ? await prisma.lab_comparisons.findUnique({
-          where: { comparison_id: before.ref_comparison_id },
-          select: { comparison_id: true, a_crop_url: true, b_crop_url: true },
-        })
-      : null;
+    const reuse = before ? await findSame(scope.progressId, mode, a, b) : null;
 
     const aKey = reuse?.a_crop_url ?? (await saveFile(cropA, "lab", "png"));
     const bKey = reuse?.b_crop_url ?? (await saveFile(cropB, "lab", "png"));
@@ -325,11 +353,6 @@ export async function compare(userId: bigint, caseId: bigint, body: CompareBody)
                 ...data,
               },
             });
-
-        await tx.progress_activity.updateMany({
-          where: { progress_id: scope.progressId, idempotency_key: key, ref_comparison_id: null },
-          data: { ref_comparison_id: row.comparison_id },
-        });
 
         const notifications = rule ? await unlockByClue(scope.progressId, caseId, rule.result_clue_id, tx) : [];
         const p = await tx.case_progress.findUniqueOrThrow({
