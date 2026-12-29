@@ -3,6 +3,9 @@ import { caseIdParamSchema } from "./cases.validator.js";
 
 export { caseIdParamSchema };
 
+// GET / lists the drafts; there is no other list yet
+export const caseListQuerySchema = z.object({ status: z.literal("draft").default("draft") });
+
 // الـextraction نفسه بينفحص كامل بالـservice (importReadyExtractionSchema)، هون بس لازم يكون موجود
 export const extractionBodySchema = z.object({
   extraction: z.record(z.string(), z.unknown(), { error: "extraction is required" }),

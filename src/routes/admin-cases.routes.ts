@@ -9,6 +9,13 @@ export const adminCasesRouter = Router();
 
 // كل شي هون للأدمن بس
 adminCasesRouter.use(requireAuth, requireRole("admin"));
+// drafts and Part C: never kept by the browser or anything on the way
+adminCasesRouter.use((_req, res, next) => { res.set("Cache-Control", "no-store"); next(); });
+
+// going back to a saved case (read only)
+adminCasesRouter.get("/", adminCasesController.listDrafts);
+adminCasesRouter.get("/:caseId/case-file", adminCasesController.getCaseFile);
+adminCasesRouter.get("/:caseId/solution", adminCasesController.getSolution);            // Part C, on its own
 
 adminCasesRouter.post("/import/preview", uploadDocx, adminCasesController.previewImport);
 adminCasesRouter.post("/import/validate", adminCasesController.validateImport);

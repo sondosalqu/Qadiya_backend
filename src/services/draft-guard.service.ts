@@ -33,6 +33,8 @@ export async function withDraftCase<T>(caseId: bigint, fn: (tx: Tx) => Promise<T
     return await prisma.$transaction(async (tx) => {
       await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${LOCK_WAIT}'`);
       await assertDraftCase(tx, caseId, what);
+      // "last saved" in the list of the drafts (before fn: a published case cannot be updated any more)
+      await tx.$executeRaw`UPDATE cases SET updated_at = now() WHERE case_id = ${caseId}`;
       return fn(tx);
     }, { maxWait: 10_000, timeout: 30_000 });
   } catch (err) {
