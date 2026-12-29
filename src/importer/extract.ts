@@ -6,6 +6,7 @@ import { parseEvidence } from "./parse/evidence.js";
 import { buildContainers } from "./parse/containers.js";
 import { parseDocuments } from "./parse/documents.js";
 import { parseGroundTruth } from "./parse/ground-truth.js";
+import { parseCharacters } from "./parse/characters.js";
 import { suggest } from "./suggest.js";
 import { textRank } from "./util/summarize.js";
 import { dayOf } from "./util/dates.js";
@@ -17,6 +18,7 @@ import { extractionSchema, type Extraction } from "./schema.js";
 
      read → split → cover → persons → evidence & scenes → containers → documents
           → ground truth (+ inferred clues) → summaries → suggestions
+          → character sheets (secret; split keeps them away from every other parser)
    The result ALWAYS has the same shape. Whether it may be imported is
    decided by importReadyExtractionSchema (errors, unclassified, keys).
    ===================================================================== */
@@ -98,6 +100,15 @@ export async function extractCase(data: Buffer | Uint8Array, limits: Partial<Rea
   const suggestions = suggest(docs.statements, groundTruth, gt.clue_candidates, people.resolver);
   suggestions.lab_pairs = suggestions.lab_pairs.map((p) => ({ ...p, clue: p.clue ? renamed.get(p.clue) ?? p.clue : null }));
 
+  // section 8 of Part C, after the clues so that "Revealed By" can name one of them
+  const sheets = parseCharacters(split.characterSheets, {
+    people: people.persons,
+    evidence: new Set(ev.evidence.map((e) => e.key)),
+    posts: docs.posts,
+    clues: new Set([...clues.map((c) => c.key), ...box.containers.map((c) => c.key)]),
+    renamedClues: renamed,
+  });
+
   const extraction: Extraction = {
     case: {
       case_number: cover.case_number ?? MISSING,
@@ -125,11 +136,12 @@ export async function extractCase(data: Buffer | Uint8Array, limits: Partial<Rea
     posts: docs.posts,
     ground_truth: groundTruth,
     clue_candidates: clues,
+    characters: sheets.characters,
     suggestions,
     issues: [
       ...placeholderIssues(blocks),
       ...warnings.map((w) => ({ level: "warning" as const, code: "READER_WARNING", message: w, location: null })),
-      ...split.issues, ...cover.issues, ...people.issues, ...ev.issues, ...box.issues, ...docs.issues, ...gt.issues,
+      ...split.issues, ...cover.issues, ...people.issues, ...ev.issues, ...box.issues, ...docs.issues, ...gt.issues, ...sheets.issues,
     ],
     unclassified: docs.unclassified,
   };

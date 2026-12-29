@@ -1,9 +1,12 @@
 // Builds the official QADIYA case-file template + a filled example (to prove the template works)
 // + the one-page rules guide for whoever writes a case.
-//   node build_template.js
-const fs = require("fs");
-const { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell, WidthType, HeadingLevel, LevelFormat,
-        AlignmentType, BorderStyle, ShadingType, PageBreak, Footer, PageNumber } = require("docx");
+//   node tools/build_template.js          → docs/ (all three) and tests/importer/template/ (template + example)
+//   node tools/build_template.js <folder>  → that folder only, to look at them first
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell, WidthType, HeadingLevel, LevelFormat,
+        AlignmentType, BorderStyle, ShadingType, PageBreak, Footer, PageNumber } from "docx";
 
 const FONT = "Arial";
 const GREY = "6B7280", PH = "1D4ED8";
@@ -58,6 +61,20 @@ function doc(children) {
     }],
   });
 }
+
+// the interview voices (src/services/interview-voice.service.ts); tests/importer/template.test.ts checks that the guide names them all
+const VOICES = {
+  female: ["Zephyr", "Kore", "Leda", "Aoede", "Callirrhoe", "Autonoe", "Despina", "Erinome", "Laomedeia", "Achernar", "Gacrux", "Pulcherrima", "Vindemiatrix", "Sulafat"],
+  male: ["Puck", "Charon", "Fenrir", "Orus", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Algenib", "Rasalgethi", "Alnilam", "Schedar", "Achird", "Zubenelgenubi", "Sadachbia", "Sadaltager"],
+};
+
+// one character sheet: the title, who they are, what they know
+const sheet = (title, details, facts) => [
+  H(HeadingLevel.HEADING_3, title),
+  fields(details),
+  gap(),
+  table(["Fact", "Disclosure", "True / Lie", "Revealed By"], facts, [4660, 1700, 1100, 1900]),
+];
 
 /* =====================================================================
    THE CASE FILE — one definition, two outputs:
@@ -196,6 +213,35 @@ function caseFile(v) {
 
     H(HeadingLevel.HEADING_2, "7. Established Relationships"),
     B(v("[Full Name] [verb] [Full Name or object] ([E-00])", "Rami Qadri killed Saeed Qadri (E-01).")),
+
+    // section 8: SECRET, for the interviews. One "Character: Full Name" per person
+    H(HeadingLevel.HEADING_2, "8. Character Sheets"),
+    ...sheet(v("Character: [Full Name]", "Character: Rami Qadri"), [
+      ["Personality", v("[Who this person is and how they behave under pressure]", "Proud and careful. Ashamed of his debts, and gets defensive when money is mentioned.")],
+      ["Speaking Style", v("[How this person talks]", "Short, polite answers. Answers a question with a question when he is nervous.")],
+      ["Voice", v("[A voice name from the Writing Rules — or —]", "Charon")],
+      ["Skin Tone", v("[#RRGGBB — or —]", "#C68642")],
+      ["Hair Style", v("[short / long / bald — or —]", "short")],
+      ["Hair Color", v("[#RRGGBB — or —]", "#2B1B10")],
+      ["Facial Hair", v("[none / beard / mustache — or —]", "beard")],
+      ["Headwear", v("[none / hijab — or —]", "none")],
+      ["Headwear Color", v("[#RRGGBB — or —]", "—")],
+      ["Glasses", v("[Yes / No — or —]", "No")],
+      ["Shirt Color", v("[#RRGGBB — or —]", "#1F3A5F")],
+    ], [
+      [v("[What this person says when asked]", "I was at home in Rafidia, asleep, from midnight until morning."), "Free", v("[True / Lie]", "Lie"), "—"],
+      [v("[What this person admits only when shown one proof]", "I parked in the alley behind the bakery at 04:25."), "When Confronted", v("[True / Lie]", "True"), v("[ONE of: E-00 / Post by Full Name (HH:MM)]", "E-03")],
+      ...v([], [["I had already asked my father for money the day before, and he refused.", "When Confronted", "True", "E-06"]]),
+      [v("[What this person knows and never admits]", "I struck my father with the rolling pin."), "Never", v("[True / Lie]", "True"), "—"],
+    ]),
+    ...v([], sheet("Character: Hatem Saleh", [
+      ["Personality", "Honest and shy. Afraid of losing his job, and still shocked by what he saw."],
+      ["Speaking Style", "Simple words, a little fast. Repeats himself when he is nervous."],
+      ["Voice", "Puck"],
+    ], [
+      ["I came at 05:30, as every day, and found Mr. Saeed on the floor.", "Free", "True", "—"],
+      ["Rami and his father argued about money in the shop many times.", "Free", "True", "—"],
+    ])),
   ];
 }
 
@@ -205,7 +251,7 @@ function guide() {
   return [
     BOLD("QADIYA — HOW TO WRITE A CASE FILE", 32),
     P("Start from QADIYA_Case_Template.docx. Replace every blue [placeholder]. Keep every heading and every column title as it is. Look at QADIYA_Case_Example.docx to see a complete case."),
-    H(HeadingLevel.HEADING_2, "The 8 rules (a file that breaks one is rejected, with a message)"),
+    H(HeadingLevel.HEADING_2, "The 9 rules (a file that breaks one is rejected, with a message)"),
     ...R(1, "Cover", "Case Number, Title, Victim and Date of Incident must be filled in."),
     ...R(2, "Three parts, in order", "PART A = what players see at the start. PART B = documents unlocked during the game. PART C = the solution; players never see it. Never put the solution in Part A or B."),
     ...R(3, "People", "Every person has a full name (first and last) and a status: Victim, Person of Interest, or Witness. Write the name the same way everywhere."),
@@ -214,12 +260,20 @@ function guide() {
     ...R(6, "Final report (Part C)", "These four sections are required: Summary of Findings, Persons Charged, Reconstruction of Events, Evidence Supporting the Charges. Persons Eliminated, Evidence Not Connected and Established Relationships are optional but make scoring better."),
     ...R(7, "Proofs must exist", "Every proof in Part C (E-03, \"Statement of Hatem Saleh\", \"Post by Rami Qadri (00:05)\") must be something that exists in Part A or B. Each event of the Reconstruction has exactly ONE proof."),
     ...R(8, "Things the player opens", "A laptop, a USB stick, a phone, a diary, a letter or a CCTV system can hold other exhibits. Register the holder as an exhibit (E-06 Pocket diary), then write its code in the \"Found In\" column of every exhibit inside it (E-07 Diary page → Found In: E-06). Leave \"—\" for everything else. Inside a CCTV system: videos only. Inside a diary or a letter: images or documents only. Only one level: a file inside a USB inside a laptop is not allowed."),
+    ...R(9, "Character sheets (Part C, section 8)", "For the interviews: who a character is and what they know. Players never see this section, so it must stay in Part C. The whole section is optional: delete it, or write a sheet only for some people. Every sheet starts with the title \"Character: Full Name\" (the full name, as in Persons Involved; one sheet per person), then its two tables, and nothing else. See \"How to fill a character sheet\" below."),
+    H(HeadingLevel.HEADING_2, "How to fill a character sheet"),
+    B("Personality and Speaking Style: free text. Voice and the look (Skin Tone … Shirt Color): optional, write — to leave one out. Colours are #RRGGBB. Nothing is ever guessed from a name."),
+    B("Voice — female: " + VOICES.female.join(", ") + ". Male: " + VOICES.male.join(", ") + ". Another name is refused. With no voice, the default voice is used (a warning)."),
+    B("Disclosure: Free = says it when asked. When Confronted = admits it only when shown one proof. Never = knows it, never admits it."),
+    B("True / Lie: always written, only True or Lie. A lie is something the character says that is not true."),
+    B("Revealed By: only for When Confronted, and then exactly ONE thing that exists in Part A or B: an exhibit (E-03) or a post (Post by Rami Qadri (00:05), or POST-01). A statement cannot be used. If the person wrote several posts, write the time. For Free and Never write —."),
+    B("A reference or a name that does not exist, or could mean two things, is an error: the importer never chooses for you."),
     H(HeadingLevel.HEADING_2, "Good to know"),
     B("How importance is decided: Principal Evidence = critical clue, Corroborating Evidence = supporting clue, Evidence Not Connected = red herring. You never write \"critical\" yourself."),
     B("Optional documents (scene report, social media, Part B documents): delete the ones you do not need, or copy one to add more. Keep the numbering A1, A2 … B1, B2."),
     B("Photos: write [PHOTOGRAPH] then the file name you will upload (scene_bakery_floor.jpg, E-03.mp4). The images themselves are uploaded later in the admin panel."),
     B("Times: 24-hour HH:MM is safest (04:30). Dates: October 20, 2026."),
-    B("Game rules (who unlocks what, character personalities, lab comparisons, image crops) are NOT written in this file. They are set in the admin wizard after the import."),
+    B("Game rules (who unlocks what, lab comparisons, image crops) are NOT written in this file. They are set in the admin panel after the import. The character sheets can also be written or changed there, on the Characters page."),
     H(HeadingLevel.HEADING_2, "Image and video file names"),
     P("After saving the case, the admin can drop all the files at once. Each file goes to the right place by its name:"),
     B("cover.jpg — the case cover in the Cases Hub (optional)."),
@@ -234,6 +288,7 @@ function guide() {
     B("Every E-code in Part C exists in an exhibit table."),
     B("Every code in a \"Found In\" column is a laptop, USB, phone, diary, letter or CCTV system registered as an exhibit."),
     B("Every event in the Reconstruction has a time and one proof."),
+    B("Every fact in a character sheet says True or Lie, and every When Confronted fact names one proof."),
   ];
 }
 
@@ -242,8 +297,13 @@ function guide() {
   const fill = (_ph, ex) => ex;
   // the template: placeholders inside the same structure (headings that hold a value use the placeholder)
   const tmpl = caseFile((ph, ex) => (ex === undefined ? ph : keep(ph)));
-  fs.writeFileSync("QADIYA_Case_Template.docx", await Packer.toBuffer(doc(tmpl)));
-  fs.writeFileSync("QADIYA_Case_Example.docx", await Packer.toBuffer(doc(caseFile(fill))));
-  fs.writeFileSync("QADIYA_Case_Writing_Rules.docx", await Packer.toBuffer(doc(guide())));
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const only = process.argv[2];
+  const docs = only ?? path.join(root, "docs");
+  const write = (name, buffer, dirs) => dirs.forEach((d) => fs.writeFileSync(path.join(d, name), buffer));
+  const both = only ? [only] : [docs, path.join(root, "tests/importer/template")];
+  write("QADIYA_Case_Template.docx", await Packer.toBuffer(doc(tmpl)), both);
+  write("QADIYA_Case_Example.docx", await Packer.toBuffer(doc(caseFile(fill))), both);
+  write("QADIYA_Case_Writing_Rules.docx", await Packer.toBuffer(doc(guide())), [docs]);
   console.log("done");
 })();

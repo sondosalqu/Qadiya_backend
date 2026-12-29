@@ -244,6 +244,31 @@ export const suggestionsSchema = z.object({
   })),
 });
 
+// ----- character sheets (Part C, section 8): SECRET, see S2 -----
+// What makes the character admit a fact: ONE thing that exists in this file. An exhibit or a post becomes
+// its clue when the case is saved (clueFor); a clue is never made for a reference that does not exist.
+export const revealRef = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("evidence"), key: evidenceKey }),
+  z.object({ kind: z.literal("post"), key: postKey }),
+  z.object({ kind: z.literal("clue"), key: clueKey }),          // a clue candidate or a container of this file
+]);
+export const characterFactSchema = z.object({
+  fact: z.string().trim().min(1),
+  disclosure: z.enum(["free", "on_confront", "never"]),
+  truthful: z.boolean(),                           // false = a lie. Always written in the file, never a default
+  revealed_by: revealRef.nullable(),
+}).refine((f) => (f.disclosure === "on_confront") === (f.revealed_by !== null),
+  { message: "A fact has a reveal reference when, and only when, it is revealed on confrontation", path: ["revealed_by"] });
+export const characterSheetSchema = z.object({
+  person: personKey,
+  personality: z.string().nullable(),
+  speaking_style: z.string().nullable(),
+  voice_name: z.string().nullable(),               // as written; checked against the interview voices by the service
+  appearance: z.record(z.string(), z.union([z.string(), z.boolean()])).nullable(),   // same: checked by the service
+  facts: z.array(characterFactSchema),
+  source,
+});
+
 export const issueSchema = z.object({
   level: z.enum(["error", "warning"]),
   code: z.string(),                                // MISSING_PART_C, UNKNOWN_PERSON, BAD_DATE ...
@@ -276,6 +301,8 @@ export const extractionSchema = z.object({
   ground_truth: groundTruthSchema.nullable(),      // null is allowed HERE so the admin gets a full error report
   containers: z.array(containerSchema).default([]),
   clue_candidates: z.array(clueCandidateSchema),
+  // a file (or an older request) without section 8 has none
+  characters: z.array(characterSheetSchema).default([]),
   suggestions: suggestionsSchema,
   issues: z.array(issueSchema),
   unclassified: z.array(unclassifiedSchema),
@@ -335,6 +362,7 @@ function checkExtractionRefs(x: z.infer<typeof extractionSchema>, ctx: Ctx): Key
   x.clue_candidates.forEach((c, i) => c.refs.forEach((r, j) => needRef(k, r, ["clue_candidates", i, "refs", j], ctx)));
   uniqueKeys(x.clue_candidates, ["clue_candidates"], ctx);
   checkContainers(x, k, ctx);
+  checkCharacters(x, k, ctx);
 
   const g = x.ground_truth;
   if (g) {
@@ -357,6 +385,21 @@ function checkExtractionRefs(x: z.infer<typeof extractionSchema>, ctx: Ctx): Key
     if (new Set(seqs).size !== seqs.length) ctx.addIssue({ code: "custom", path: [...gp, "timeline"], message: "Duplicate timeline seq" });
   }
   return k;
+}
+
+// character sheets: a known person, one sheet each, and every reveal reference exists in this case
+function checkCharacters(x: z.infer<typeof extractionSchema>, k: Keys, ctx: Ctx) {
+  const clues = new Set([...x.clue_candidates.map((c) => c.key), ...x.containers.map((c) => c.key)]);
+  const seen = new Set<string>();
+  x.characters.forEach((c, i) => {
+    need(k.person, c.person, ["characters", i, "person"], ctx, "person");
+    if (seen.has(c.person)) ctx.addIssue({ code: "custom", path: ["characters", i, "person"], message: `${c.person} has two character sheets` });
+    seen.add(c.person);
+    c.facts.forEach((f, j) => {
+      const r = f.revealed_by;
+      if (r) need(r.kind === "clue" ? clues : k[r.kind], r.key, ["characters", i, "facts", j, "revealed_by", "key"], ctx, r.kind);
+    });
+  });
 }
 
 // containers: every "Found In" points to a container of the right kind, one level only, no loops
@@ -533,6 +576,8 @@ export const casePackageSchema = z.object({
 });
 
 export type Extraction = z.infer<typeof extractionSchema>;
+export type RevealRef = z.infer<typeof revealRef>;
+export type CharacterSheet = z.infer<typeof characterSheetSchema>;
 
 /** A person can be interviewed unless the admin chose otherwise; by default the victim cannot.
     "The victim" is what the admin confirmed in the review: case.victim, or the role "victim".
