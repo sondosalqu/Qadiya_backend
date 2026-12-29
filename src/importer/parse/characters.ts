@@ -3,7 +3,7 @@ import { CHARACTER_TITLE, type CharacterSheetsSection, type SplitIssue } from ".
 import { normLabel } from "../util/fields.js";
 import { codesIn, normCode } from "../util/codes.js";
 import { NameResolver, normName, type KnownPerson } from "../util/names.js";
-import type { CharacterSheet, RevealRef } from "../schema.js";
+import type { CharacterSheet, RejectedCharacter, RevealRef } from "../schema.js";
 
 /* =====================================================================
    PARSER — PART C, section 8: the CHARACTER SHEETS (for the interviews)
@@ -16,8 +16,8 @@ import type { CharacterSheet, RevealRef } from "../schema.js";
           Never           knows it, never admits it                Revealed By: —
 
    SECRET: never sent to a player. Nothing is guessed: a missing or unclear value is an error, a name or a
-   reference that could mean two things is refused (never "the first one"), and a row with an error is not
-   kept. Voice and look are kept as written; the import service checks them (this folder has no database
+   reference that could mean two things is refused (never "the first one"), and what has an error is never
+   accepted nor lost: it goes to `rejected` with its text and its reasons. Voice and look are kept as written; the import service checks them (this folder has no database
    and no interview code).
    ===================================================================== */
 
@@ -139,58 +139,94 @@ const isFactsTable = (b: Block & { kind: "table" }) => {
   return head.length > 2 || head.includes("fact") || head.includes("disclosure");
 };
 
-export function parseCharacters(sections: CharacterSheetsSection[], known: KnownForCharacters): { characters: CharacterSheet[]; issues: SplitIssue[] } {
+type Reason = RejectedCharacter["reasons"][number];
+type Inner = Exclude<RejectedCharacter, { kind: "sheet" }>;          // a rejected fact, field or block
+type SheetContent = Omit<CharacterSheet, "person" | "source">;
+
+// what was written, as plain text: the admin sees all of it before correcting or removing an item
+const written = (blocks: Block[]) => blocks.map((b) => (b.kind === "table"
+  ? b.rows.map((r) => r.map((c) => c.trim()).join(" | ")).join("\n") : b.text.trim())).filter(Boolean).join("\n");
+const sheetText = (title: string, blocks: Block[]) => [title, written(blocks)].filter(Boolean).join("\n");
+
+/** characters = what is clear and complete; rejected = everything with an error, with its text and its reasons;
+    issues = warnings only. */
+export function parseCharacters(sections: CharacterSheetsSection[], known: KnownForCharacters, misplaced: CharacterSheetsSection[] = []):
+    { characters: CharacterSheet[]; rejected: RejectedCharacter[]; issues: SplitIssue[] } {
   const characters: CharacterSheet[] = [];
+  const rejected: RejectedCharacter[] = [];
   const issues: SplitIssue[] = [];
-  const add = (level: "error" | "warning", code: string, message: string, location: string) => issues.push({ level, code, message, location });
+  const ignored = (message: string, location: string) => issues.push({ level: "warning", code: "CHARACTER_TEXT_IGNORED", message, location });
+
+  for (const s of misplaced)
+    rejected.push({ kind: "block", person: null, removed: false, source: s.location, title: "Character Sheets outside Part C",
+      original: [s.location, written(s.intro), ...s.sheets.map((q) => sheetText(q.title, q.blocks))].filter(Boolean).join("\n"),
+      reasons: [{ code: "CHARACTER_SHEETS_OUTSIDE_PART_C",
+        message: "The Character Sheets are secret: they must be section 8 of Part C (Final Investigation Report)." }] });
 
   for (const section of sections) {
-    for (const b of section.intro) {
-      if (b.kind === "table") add("error", "CHARACTER_WITHOUT_NAME", "A table is written before the first title \"Character: Full Name\".", section.location);
-      else if (b.text.trim()) add("warning", "CHARACTER_TEXT_IGNORED", `"${b.text.slice(0, 60)}" is not part of a character sheet; it was not saved.`, section.location);
-    }
+    if (section.intro.some((b) => b.kind === "table"))
+      rejectSheet("", section.intro, section.location, sheetText("", section.intro),
+        { code: "CHARACTER_WITHOUT_NAME", message: "A table is written before the first title \"Character: Full Name\"." });
+    else for (const b of section.intro)
+      if (b.kind !== "table" && b.text.trim()) ignored(`"${b.text.slice(0, 60)}" is not part of a character sheet; it was not saved.`, section.location);
+
     for (const sub of section.sheets) {
       const where = `${section.location} > ${sub.title}`;
+      const text = sheetText(sub.title, sub.blocks);
       const title = CHARACTER_TITLE.exec(sub.title.trim());
       if (!title) {
-        add("error", "CHARACTER_WITHOUT_NAME", `"${sub.title}" is not a character: every sheet starts with the title "Character: Full Name", and has no inner titles.`, where);
+        rejectSheet(sub.title, sub.blocks, where, text, { code: "CHARACTER_WITHOUT_NAME",
+          message: `"${sub.title}" is not a character: every sheet starts with the title "Character: Full Name", and has no inner titles.` });
         continue;
       }
       const who = onePerson(title[1], known.people);
       if ("fail" in who) {
-        add("error", who.fail.code === "AMBIGUOUS" ? "AMBIGUOUS_CHARACTER" : "UNKNOWN_CHARACTER", `The character "${title[1]}" is not clear: ${who.fail.message}.`, where);
+        rejectSheet(title[1], sub.blocks, where, text, { code: who.fail.code === "AMBIGUOUS" ? "AMBIGUOUS_CHARACTER" : "UNKNOWN_CHARACTER",
+          message: `The character "${title[1]}" is not clear: ${who.fail.message}.` });
         continue;
       }
       if (characters.some((c) => c.person === who.ok)) {
-        add("error", "DUPLICATE_CHARACTER", `${title[1]} has two character sheets; write one.`, where);
+        rejectSheet(title[1], sub.blocks, where, text, { code: "DUPLICATE_CHARACTER", message: `${title[1]} has two character sheets; write one.` });
         continue;
       }
-      characters.push(readSheet(who.ok, sub.blocks, where));
+      const { sheet, inner } = readSheet(who.ok, sub.blocks, where);
+      characters.push({ person: who.ok, ...sheet, source: where });
+      rejected.push(...inner);
     }
   }
-  return { characters, issues };
+  return { characters, rejected, issues };
 
-  function readSheet(person: string, blocks: Block[], where: string): CharacterSheet {
-    const sheet: CharacterSheet = { person, personality: null, speaking_style: null, voice_name: null, appearance: null, facts: [], source: where };
+  // a sheet that belongs to nobody yet is still read, so it is whole again once the admin chooses the person
+  function rejectSheet(name: string, blocks: Block[], where: string, original: string, reason: Reason) {
+    const { sheet, inner } = readSheet(null, blocks, where);
+    rejected.push({ kind: "sheet", name: name.trim(), sheet, inner, source: where, original: original || where, reasons: [reason], removed: false });
+  }
+
+  function readSheet(person: string | null, blocks: Block[], where: string): { sheet: SheetContent; inner: Inner[] } {
+    const sheet: SheetContent = { personality: null, speaking_style: null, voice_name: null, appearance: null, facts: [] };
+    const inner: Inner[] = [];
     const seen = new Set<string>();
     const look: Record<string, string | boolean> = {};
     for (const b of blocks) {
       if (b.kind !== "table") {
-        if (b.text.trim()) add("warning", "CHARACTER_TEXT_IGNORED", `"${b.text.slice(0, 60)}" is outside the tables of the sheet; it was not saved.`, where);
+        if (b.text.trim()) ignored(`"${b.text.slice(0, 60)}" is outside the tables of the sheet; it was not saved.`, where);
         continue;
       }
-      if (isFactsTable(b)) { readFacts(sheet, b.rows, where); continue; }
+      if (isFactsTable(b)) { readFacts(sheet, inner, person, b.rows, where); continue; }
       for (const row of b.rows) {
         const label = normLabel(row[0] ?? "");
         const value = clean(row[1]);
-        if (!label || (label === "field" && normLabel(value) === "details")) continue;
+        if (!label && !value) continue;
+        if (label === "field" && normLabel(value) === "details") continue;
+        const refuse = (code: string, message: string) => inner.push({ kind: "field", person, removed: false, source: where,
+          label: (row[0] ?? "").trim(), value: (row[1] ?? "").trim(), original: `${(row[0] ?? "").trim()}: ${(row[1] ?? "").trim()}`, reasons: [{ code, message }] });
         const text = TEXT_FIELDS[label], lookKey = LOOK_FIELDS[label];
         if (!text && !lookKey) {
-          add("error", "UNKNOWN_CHARACTER_FIELD", `"${row[0]}" is not a field of a character sheet. Use: Personality, Speaking Style, Voice, Skin Tone, Hair Style, Hair Color, Facial Hair, Headwear, Headwear Color, Glasses, Shirt Color.`, where);
+          refuse("UNKNOWN_CHARACTER_FIELD", `"${row[0] ?? ""}" is not a field of a character sheet. Use: Personality, Speaking Style, Voice, Skin Tone, Hair Style, Hair Color, Facial Hair, Headwear, Headwear Color, Glasses, Shirt Color.`);
           continue;
         }
         const key = text ?? lookKey;
-        if (seen.has(key)) { add("error", "DUPLICATE_CHARACTER_FIELD", `"${row[0]}" is written twice.`, where); continue; }
+        if (seen.has(key)) { refuse("DUPLICATE_CHARACTER_FIELD", `"${row[0]}" is written twice.`); continue; }
         seen.add(key);
         if (!value) continue;
         if (text) sheet[text] = (row[1] ?? "").trim();
@@ -198,41 +234,56 @@ export function parseCharacters(sections: CharacterSheetsSection[], known: Known
       }
     }
     if (Object.keys(look).length) sheet.appearance = look;
-    return sheet;
+    return { sheet, inner };
   }
 
-  function readFacts(sheet: CharacterSheet, rows: string[][], where: string) {
-    const head = rows[0].map(columnName);
+  function readFacts(sheet: SheetContent, inner: Inner[], person: string | null, rows: string[][], where: string) {
+    const head = (rows[0] ?? []).map(columnName);
     const col = Object.fromEntries(Object.entries(COLUMNS).map(([k, name]) => [k, head.indexOf(columnName(name))])) as Record<keyof typeof COLUMNS, number>;
     const missing = Object.entries(COLUMNS).filter(([k]) => col[k as keyof typeof COLUMNS] < 0).map(([, name]) => name);
-    if (missing.length) {
-      add("error", "BAD_FACTS_TABLE", `The table of facts has no column ${missing.map((m) => `"${m}"`).join(", ")}. Its columns are: ${Object.values(COLUMNS).join(" | ")}.`, where);
+    const noHead = missing.length === Object.keys(COLUMNS).length;       // the table has no title row: its first row is a fact too
+    const columnsError = missing.length
+      ? { code: "BAD_FACTS_TABLE", message: `The table of facts has no column ${missing.map((m) => `"${m}"`).join(", ")}. Its columns are: ${Object.values(COLUMNS).join(" | ")}.` } : null;
+    const body = (noHead ? rows : rows.slice(1)).filter((row) => row.some((c) => clean(c)));
+    if (columnsError && !body.length) {
+      inner.push({ kind: "block", person, removed: false, source: where, title: "Table of facts", original: written([{ kind: "table", index: 0, rows }]) || "(an empty table)", reasons: [columnsError] });
       return;
     }
-    rows.slice(1).forEach((row, n) => {
-      if (row.every((c) => !clean(c))) return;                      // an empty line of the table
-      const fact = clean(row[col.fact]) ? row[col.fact].trim() : "";
+    const used = new Set(Object.values(col));
+    body.forEach((row, n) => {
+      const cell = (k: keyof typeof COLUMNS) => (col[k] < 0 ? "" : row[col[k]]);
+      const original = row.map((c, i) => `${noHead ? `Column ${i + 1}` : (rows[0][i] ?? "").trim() || `Column ${i + 1}`}: ${c.trim() || "—"}`).join("\n");
+      const fact = clean(cell("fact")) ? cell("fact").trim() : "";
       const label = fact ? `"${fact.length > 60 ? fact.slice(0, 57) + "…" : fact}"` : `row ${n + 1}`;
-      const before = issues.length;
-      const err = (code: string, message: string) => add("error", code, `Fact ${label}: ${message}.`, where);
+      const reasons: Reason[] = [];
+      const err = (code: string, message: string) => { reasons.push({ code, message: `Fact ${label}: ${message}.` }); };
+      const has = (k: keyof typeof COLUMNS) => col[k] >= 0;             // a missing column is one error, not one per value
+      if (columnsError) reasons.push(columnsError);
 
-      if (!fact) err("FACT_WITHOUT_TEXT", "the fact is not written");
-      const d = clean(row[col.disclosure]);
-      const disclosure = Object.hasOwn(DISCLOSURE, d.toLowerCase()) ? DISCLOSURE[d.toLowerCase()] : null;
-      if (!disclosure) err("BAD_DISCLOSURE", `${d ? `"${d}" is not a disclosure` : "the disclosure is missing"}; write Free, When Confronted or Never`);
-      const t = clean(row[col.truth]);
+      if (!fact && has("fact")) err("FACT_WITHOUT_TEXT", "the fact is not written");
+      const d = clean(cell("disclosure"));
+      let disclosure = Object.hasOwn(DISCLOSURE, d.toLowerCase()) ? DISCLOSURE[d.toLowerCase()] : null;
+      if (!disclosure && has("disclosure")) err("BAD_DISCLOSURE", `${d ? `"${d}" is not a disclosure` : "the disclosure is missing"}; write Free, When Confronted or Never`);
+      const t = clean(cell("truth"));
       const truthful = Object.hasOwn(TRUTH, t.toLowerCase()) ? TRUTH[t.toLowerCase()] : null;
-      if (truthful === null) err("BAD_TRUTH", `${t ? `"${t}" is not accepted` : "True or Lie is missing"}; write True or Lie`);
+      if (truthful === null && has("truth")) err("BAD_TRUTH", `${t ? `"${t}" is not accepted` : "True or Lie is missing"}; write True or Lie`);
 
-      const by = clean(row[col.by]);
+      const by = clean(cell("by"));
       let revealed_by: RevealRef | null = null;
-      if (disclosure === "on_confront" && !by) err("REVEAL_MISSING", "a fact told When Confronted needs what reveals it in \"Revealed By\"");
-      else if (disclosure !== "on_confront" && disclosure && by) err("REVEAL_NOT_ALLOWED", "only a fact told When Confronted has a \"Revealed By\"; write —");
-      else if (by) {
+      if (disclosure === "on_confront" && !by) { if (has("by")) err("REVEAL_MISSING", "a fact told When Confronted needs what reveals it in \"Revealed By\""); }
+      else if (disclosure !== "on_confront" && disclosure && by) {
+        err("REVEAL_NOT_ALLOWED", "only a fact told When Confronted has a \"Revealed By\"; write —");
+        disclosure = null;                                               // one of the two is wrong: the admin says which
+      } else if (by) {
         const r = revealRefOf(by, known);
         if ("fail" in r) err(r.fail.code, r.fail.message); else revealed_by = r.ok;
       }
-      if (issues.length === before) sheet.facts.push({ fact, disclosure: disclosure!, truthful: truthful!, revealed_by });
+      if (reasons.length) inner.push({ kind: "fact", person, removed: false, source: where, original, reasons, draft: { fact, disclosure, truthful, revealed_by } });
+      else {
+        sheet.facts.push({ fact, disclosure: disclosure!, truthful: truthful!, revealed_by });
+        const extra = row.filter((c, i) => !used.has(i) && clean(c));     // a column of the author's own, e.g. "Notes"
+        if (extra.length) ignored(`Fact ${label}: "${extra.join(" | ").slice(0, 60)}" is in a column the sheet does not have; it was not saved.`, where);
+      }
     });
   }
 }

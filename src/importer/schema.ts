@@ -268,6 +268,36 @@ export const characterSheetSchema = z.object({
   facts: z.array(characterFactSchema),
   source,
 });
+/* What section 8 says but could not be accepted. Nothing written there disappears in silence: each item keeps
+   its original text, its place and every reason, and the case cannot be saved while one is still open. An item
+   leaves the list only when the admin corrects it (it becomes a sheet, a fact or a field above) or removes it on
+   purpose: then it stays here with removed = true, and the result of the import lists it under "not saved".
+   `draft` holds only the values that were written clearly; an unclear one is null (never a guess). */
+const rejectedBase = {
+  source: z.string(),                              // "C1 > 8. Character Sheets > Character: Rami Qadri"
+  original: z.string().min(1),                     // everything that was written, as text
+  reasons: z.array(z.object({ code: z.string(), message: z.string() })).min(1),
+  removed: z.boolean().default(false),
+};
+const rejectedPerson = personKey.nullable();       // whose sheet it is in; null = not known (an item inside a rejected sheet)
+const rejectedFactSchema = z.object({
+  kind: z.literal("fact"), person: rejectedPerson, ...rejectedBase,
+  draft: z.object({
+    fact: z.string(),
+    disclosure: characterFactSchema.shape.disclosure.nullable(),
+    truthful: z.boolean().nullable(),
+    revealed_by: revealRef.nullable(),
+  }),
+});
+const rejectedFieldSchema = z.object({ kind: z.literal("field"), person: rejectedPerson, ...rejectedBase, label: z.string(), value: z.string() });
+const rejectedBlockSchema = z.object({ kind: z.literal("block"), person: rejectedPerson, ...rejectedBase, title: z.string() });
+const rejectedSheetSchema = z.object({
+  kind: z.literal("sheet"), ...rejectedBase,
+  name: z.string(),                                // the name as written; the admin chooses the person
+  sheet: characterSheetSchema.omit({ person: true, source: true }),
+  inner: z.array(z.discriminatedUnion("kind", [rejectedFactSchema, rejectedFieldSchema, rejectedBlockSchema])),
+});
+export const rejectedCharacterSchema = z.discriminatedUnion("kind", [rejectedSheetSchema, rejectedFactSchema, rejectedFieldSchema, rejectedBlockSchema]);
 
 export const issueSchema = z.object({
   level: z.enum(["error", "warning"]),
@@ -303,6 +333,7 @@ export const extractionSchema = z.object({
   clue_candidates: z.array(clueCandidateSchema),
   // a file (or an older request) without section 8 has none
   characters: z.array(characterSheetSchema).default([]),
+  characters_rejected: z.array(rejectedCharacterSchema).default([]),
   suggestions: suggestionsSchema,
   issues: z.array(issueSchema),
   unclassified: z.array(unclassifiedSchema),
@@ -400,6 +431,10 @@ function checkCharacters(x: z.infer<typeof extractionSchema>, k: Keys, ctx: Ctx)
       if (r) need(r.kind === "clue" ? clues : k[r.kind], r.key, ["characters", i, "facts", j, "revealed_by", "key"], ctx, r.kind);
     });
   });
+  // an open rejected item belongs to a person of the file (its form writes into that person's sheet)
+  x.characters_rejected.forEach((r, i) => {
+    if (!r.removed && r.kind !== "sheet") need(k.person, r.person, ["characters_rejected", i, "person"], ctx, "person");
+  });
 }
 
 // containers: every "Found In" points to a container of the right kind, one level only, no loops
@@ -445,6 +480,7 @@ function checkContainers(x: z.infer<typeof extractionSchema>, k: Keys, ctx: Ctx)
    - has a ground truth (Part C present)
    - has no "error" issue
    - has no unclassified block left (the admin must classify or dismiss it)
+   - has no open rejected item of the character sheets (corrected, or removed on purpose)
    - has unique keys and NO reference to a missing key                       */
 export const importReadyExtractionSchema = extractionSchema
   .extend({ ground_truth: groundTruthSchema })
@@ -453,6 +489,9 @@ export const importReadyExtractionSchema = extractionSchema
       ctx.addIssue({ code: "custom", path: ["issues"], message: "Resolve all errors before importing" });
     if (x.unclassified.length > 0)
       ctx.addIssue({ code: "custom", path: ["unclassified"], message: "Classify or dismiss all unclassified blocks" });
+    x.characters_rejected.forEach((r, i) => {
+      if (!r.removed) ctx.addIssue({ code: "custom", path: ["characters_rejected", i], message: "Correct or remove this part of the character sheets" });
+    });
     checkExtractionRefs(x, ctx);
   });
 
@@ -578,6 +617,7 @@ export const casePackageSchema = z.object({
 export type Extraction = z.infer<typeof extractionSchema>;
 export type RevealRef = z.infer<typeof revealRef>;
 export type CharacterSheet = z.infer<typeof characterSheetSchema>;
+export type RejectedCharacter = z.infer<typeof rejectedCharacterSchema>;
 
 /** A person can be interviewed unless the admin chose otherwise; by default the victim cannot.
     "The victim" is what the admin confirmed in the review: case.victim, or the role "victim".

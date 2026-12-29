@@ -107,7 +107,7 @@ export async function extractCase(data: Buffer | Uint8Array, limits: Partial<Rea
     posts: docs.posts,
     clues: new Set([...clues.map((c) => c.key), ...box.containers.map((c) => c.key)]),
     renamedClues: renamed,
-  });
+  }, split.misplacedSheets);
 
   const extraction: Extraction = {
     case: {
@@ -137,6 +137,7 @@ export async function extractCase(data: Buffer | Uint8Array, limits: Partial<Rea
     ground_truth: groundTruth,
     clue_candidates: clues,
     characters: sheets.characters,
+    characters_rejected: sheets.rejected,
     suggestions,
     issues: [
       ...placeholderIssues(blocks),

@@ -81,6 +81,7 @@ export interface SplitResult {
   documents: DocSection[];
   dividers: Divider[];
   characterSheets: CharacterSheetsSection[];
+  misplacedSheets: CharacterSheetsSection[];   // written in Part A or B, which players read: refused, never parsed
   issues: SplitIssue[];
 }
 
@@ -222,15 +223,12 @@ function boundaryOf(b: Block, anyHeading: boolean, insideIndex: boolean): Bounda
 
 // ---------- the character sheets ----------
 type OpenDoc = DocSection & { fromPartMarker: boolean };
-function takeCharacterSheets(docs: OpenDoc[], issues: SplitIssue[]): { docs: OpenDoc[]; sections: CharacterSheetsSection[] } {
+function takeCharacterSheets(docs: OpenDoc[]): { docs: OpenDoc[]; sections: CharacterSheetsSection[]; misplaced: CharacterSheetsSection[] } {
   const sections: CharacterSheetsSection[] = [];
+  const misplaced: CharacterSheetsSection[] = [];
   const kept: OpenDoc[] = [];
-  const take = (d: OpenDoc, s: CharacterSheetsSection) => {
-    if (d.part === "C") { sections.push(s); return; }
-    // Part A and B are read by players: the sheets are refused there, and their text goes nowhere
-    issues.push({ level: "error", code: "CHARACTER_SHEETS_OUTSIDE_PART_C",
-      message: "The Character Sheets are secret: they must be section 8 of Part C (Final Investigation Report).", location: s.location });
-  };
+  // Part A and B are read by players: the sheets are refused there (parseCharacters reports them), and are in no document
+  const take = (d: OpenDoc, s: CharacterSheetsSection) => { (d.part === "C" ? sections : misplaced).push(s); };
   for (const d of docs) {
     if (/\b(index|contents)\b/i.test(d.title)) { kept.push(d); continue; }      // only listed there
     if (SHEETS_TITLE.test(d.title)) {                                            // written as a document of its own
@@ -253,7 +251,7 @@ function takeCharacterSheets(docs: OpenDoc[], issues: SplitIssue[]): { docs: Ope
     d.subsections = rest;
     kept.push(d);
   }
-  return { docs: kept, sections };
+  return { docs: kept, sections, misplaced };
 }
 
 // ---------- main ----------
@@ -327,7 +325,7 @@ export function splitDocument(blocks: Block[]): SplitResult {
   // a PART marker becomes a document only if no numbered document follows it in that part and
   // something is written under it (PART C — FINAL INVESTIGATION REPORT is a document;
   // PART B — SUPPLEMENTARY DOCUMENTS, followed directly by the next title, is just a divider)
-  const { docs: plain, sections: characterSheets } = takeCharacterSheets(docs, issues);
+  const { docs: plain, sections: characterSheets, misplaced: misplacedSheets } = takeCharacterSheets(docs);
   const documents: DocSection[] = [];
   const dividers: Divider[] = [];
   for (const d of plain) {
@@ -403,5 +401,5 @@ export function splitDocument(blocks: Block[]): SplitResult {
   if (cover.length === 0)
     issues.push({ level: "warning", code: "NO_COVER", message: "The file has no cover page before the first document.", location: null });
 
-  return { cover, documents, dividers, characterSheets, issues };
+  return { cover, documents, dividers, characterSheets, misplacedSheets, issues };
 }

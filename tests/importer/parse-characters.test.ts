@@ -41,10 +41,14 @@ const HEAD = ["Fact", "Disclosure", "True / Lie", "Revealed By"];
 const TITLE = "8. Character Sheets";
 const read = (...blocks: Block[]) => {
   const split = splitDocument([P("COVER"), H(1, "PART C — FINAL INVESTIGATION REPORT"), H(2, TITLE), ...blocks]);
-  return parseCharacters(split.characterSheets, known);
+  return parseCharacters(split.characterSheets, known, split.misplacedSheets);
 };
 const facts = (...rows: string[][]) => read(H(3, "Character: Rami Qadri"), T([HEAD, ...rows]));
-const codes = (r: { issues: { code: string }[] }) => r.issues.map((i) => i.code);
+type Read = ReturnType<typeof parseCharacters>;
+// every reason of every rejected item (inside a rejected sheet too), then the warnings
+const reasons = (r: Read) => r.rejected.flatMap((q) => [...q.reasons, ...(q.kind === "sheet" ? q.inner.flatMap((n) => n.reasons) : [])]);
+const codes = (r: Read) => [...reasons(r), ...r.issues].map((i) => i.code);
+const FULL = { personality: null, speaking_style: null, voice_name: null, appearance: null, facts: [] };
 
 describe("a character sheet", () => {
   it("is read: who they are, the voice, the look and what they know", () => {
@@ -52,7 +56,7 @@ describe("a character sheet", () => {
       T([["Field", "Details"], ["Personality", "Proud and careful."], ["Speaking Style", "Short answers."], ["Voice", "Charon"],
          ["Skin Tone", "#C68642"], ["Hair Style", "Short"], ["Headwear Colour", "—"], ["Glasses", "Yes"]]),
       T([HEAD, ["I was asleep.", "Free", "Lie", "—"], ["I parked in the alley.", "when  confronted", "TRUE", "E-03"], ["I hit him.", "Never", "True", ""], ["", "", "", ""]]));
-    expect(r.issues).toEqual([]);
+    expect([r.issues, r.rejected]).toEqual([[], []]);
     expect(r.characters).toEqual([{
       person: "P-02", personality: "Proud and careful.", speaking_style: "Short answers.", voice_name: "Charon",
       appearance: { skin_tone: "#c68642", hair_style: "short", glasses: true },
@@ -67,7 +71,7 @@ describe("a character sheet", () => {
 
   it("everything but the name is optional, and nothing is invented", () => {
     const r = read(H(3, "Character: Hatem Saleh"));
-    expect(r.issues).toEqual([]);
+    expect([r.issues, r.rejected]).toEqual([[], []]);
     expect(r.characters[0]).toMatchObject({ person: "P-03", personality: null, speaking_style: null, voice_name: null, appearance: null, facts: [] });
   });
 
@@ -77,7 +81,7 @@ describe("a character sheet", () => {
   ])("disclosure %j with truth %j is refused: %s", (d, t, code) => {
     const r = facts(["A fact.", d, t, "—"]);
     expect(codes(r)).toEqual([code]);
-    expect(r.issues[0].level).toBe("error");
+    expect(r.issues).toEqual([]);                               // not a dismissible issue: a rejected item
     expect(r.characters[0].facts).toEqual([]);                 // never saved with a guessed value
   });
 
@@ -85,7 +89,7 @@ describe("a character sheet", () => {
     expect(codes(facts(["—", "Free", "True", "—"]))).toEqual(["FACT_WITHOUT_TEXT"]);
     const r = read(H(3, "Character: Rami Qadri"), T([["Fact", "Disclosure", "Revealed By"], ["A fact.", "Free", "—"]]));
     expect(codes(r)).toEqual(["BAD_FACTS_TABLE"]);
-    expect(r.issues[0].message).toContain("True / Lie");
+    expect(reasons(r)[0].message).toContain("True / Lie");
   });
 
   it("an unknown or repeated field is an error; loose text is reported, not lost in silence", () => {
@@ -102,13 +106,13 @@ describe("whose sheet it is", () => {
   it.each(["Sami Nasser", "O. Khatib", "Khatib", "Sami"])("%s could be two people: refused, not the first one", (t) => {
     const r = name(`Character: ${t}`);
     expect(r.characters).toEqual([]);
-    expect(r.issues[0].level).toBe("error");
-    expect(["AMBIGUOUS_CHARACTER", "UNKNOWN_CHARACTER"]).toContain(r.issues[0].code);
+    expect(r.issues).toEqual([]);                               // not a dismissible issue: a rejected item
+    expect(["AMBIGUOUS_CHARACTER", "UNKNOWN_CHARACTER"]).toContain(reasons(r)[0].code);
   });
   it("two people with one name are named in the message", () => {
     const r = name("Character: Sami Nasser");
     expect(codes(r)).toEqual(["AMBIGUOUS_CHARACTER"]);
-    expect(r.issues[0].message).toMatch(/P-06.*P-07/);
+    expect(reasons(r)[0].message).toMatch(/P-06.*P-07/);
   });
   it.each(["Rami", "Hatem Salih", "Nobody Known", ""])("%j is not a full name of the file: refused", (t) => {
     const r = name(`Character: ${t}`);
@@ -117,7 +121,7 @@ describe("whose sheet it is", () => {
   });
   it("two sheets for one person, an inner title, and a table before any name are errors", () => {
     expect(codes(read(H(3, "Character: Rami Qadri"), H(3, "Character: R. Qadri")))).toEqual(["DUPLICATE_CHARACTER"]);
-    expect(codes(read(H(3, "Character: Rami Qadri"), H(4, "Relationships"), P("He killed Saeed.")))).toEqual(["CHARACTER_WITHOUT_NAME"]);
+    expect(codes(read(H(3, "Character: Rami Qadri"), H(4, "Relationships"), P("He killed Saeed.")))).toEqual(["CHARACTER_WITHOUT_NAME", "CHARACTER_TEXT_IGNORED"]);
     expect(codes(read(T([HEAD, ["x", "Free", "True", "—"]])))).toEqual(["CHARACTER_WITHOUT_NAME"]);
   });
 });
@@ -147,7 +151,7 @@ describe("Revealed By", () => {
     expect(revealRefOf(text, known)).toMatchObject({ fail: { code } });
     const r = facts(["A fact.", "When Confronted", "True", text]);
     expect(codes(r)).toEqual([code]);
-    expect(r.issues[0].level).toBe("error");
+    expect(r.issues).toEqual([]);                               // not a dismissible issue: a rejected item
     expect(r.characters[0].facts).toEqual([]);
   });
 
@@ -209,9 +213,90 @@ describe("the sheets are kept apart", () => {
   it.each(["A", "B"])("in Part %s (players read it) the sheets are an error and their text goes nowhere", (part) => {
     const split = splitDocument([P("COVER"), ...(part === "B" ? [H(1, "PART B — SUPPLEMENTARY DOCUMENTS")] : []),
       H(1, `${part}1. Incident Report`), P("Public text."), ...secret.slice(0, 3), H(1, "PART C — FINAL INVESTIGATION REPORT"), ...solution]);
-    expect(split.issues).toContainEqual(expect.objectContaining({ level: "error", code: "CHARACTER_SHEETS_OUTSIDE_PART_C" }));
     expect(split.characterSheets).toEqual([]);
+    const read = parseCharacters(split.characterSheets, known, split.misplacedSheets);
+    expect(read.characters).toEqual([]);
+    expect(read.rejected).toEqual([expect.objectContaining({ kind: "block", original: expect.stringContaining("E-77 is hidden in my car."),
+      reasons: [expect.objectContaining({ code: "CHARACTER_SHEETS_OUTSIDE_PART_C" })] })]);
     expect(JSON.stringify(split.documents)).not.toContain("E-77");
+  });
+});
+
+describe("what is rejected is kept whole", () => {
+  const sheet = (...b: Block[]) => read(H(3, "Character: Rami Qadri"), ...b);
+  const where = `C1 > ${TITLE} > Character: Rami Qadri`;
+
+  it("a fact: its text, its place, every reason, and only the values that are clear", () => {
+    const r = facts(["I sold the car.", "When Confronted", "False", "E-99"], ["I slept.", "Free", "Lie", "—"]);
+    expect(r.characters[0].facts.map((f) => f.fact)).toEqual(["I slept."]);
+    expect(r.rejected).toEqual([{
+      kind: "fact", person: "P-02", removed: false, source: where,
+      original: "Fact: I sold the car.\nDisclosure: When Confronted\nTrue / Lie: False\nRevealed By: E-99",
+      reasons: [{ code: "BAD_TRUTH", message: expect.stringContaining('"False"') }, { code: "UNKNOWN_REVEAL_REF", message: expect.stringContaining("E-99") }],
+      draft: { fact: "I sold the car.", disclosure: "on_confront", truthful: null, revealed_by: null },
+    }]);
+  });
+
+  it("a value that contradicts another is not guessed: Free with a Revealed By leaves the disclosure open", () => {
+    const [q] = facts(["A fact.", "Free", "True", "E-03"]).rejected;
+    expect(q).toMatchObject({ kind: "fact", draft: { disclosure: null, truthful: true, revealed_by: null } });
+    expect(q.original).toContain("Revealed By: E-03");
+  });
+
+  it("a field: its label and its value", () => {
+    const r = sheet(T([["Voise", "Charon"], ["Glasses", "Yes"], ["Glasses", "No"], ["", "lost?"]]));
+    expect(r.characters[0].appearance).toEqual({ glasses: true });
+    expect(r.rejected.map((q) => q.kind === "field" && [q.label, q.value, q.reasons[0].code])).toEqual([
+      ["Voise", "Charon", "UNKNOWN_CHARACTER_FIELD"], ["Glasses", "No", "DUPLICATE_CHARACTER_FIELD"], ["", "lost?", "UNKNOWN_CHARACTER_FIELD"]]);
+  });
+
+  it("every row of a facts table without a column, or without any titles, is kept", () => {
+    const noTruth = sheet(T([["Fact", "Disclosure", "Revealed By"], ["A.", "Free", "—"], ["B.", "When Confronted", "E-03"]]));
+    expect(noTruth.characters[0].facts).toEqual([]);
+    expect(noTruth.rejected.map((q) => q.kind === "fact" && q.draft)).toEqual([
+      { fact: "A.", disclosure: "free", truthful: null, revealed_by: null },
+      { fact: "B.", disclosure: "on_confront", truthful: null, revealed_by: { kind: "evidence", key: "E-03" } }]);
+    const noTitles = sheet(T([["A.", "Free", "True", "—"], ["B.", "Never", "True", "—"]]));
+    expect(noTitles.rejected.map((q) => q.original.split("\n")[0])).toEqual(["Column 1: A.", "Column 1: B."]);
+    expect(noTitles.rejected.every((q) => q.kind === "fact" && q.draft.fact === "" && q.draft.disclosure === null)).toBe(true);
+    const empty = sheet(T([["Fact", "Disclosure", "Truth"]]));
+    expect(empty.rejected).toMatchObject([{ kind: "block", original: "Fact | Disclosure | Truth", reasons: [{ code: "BAD_FACTS_TABLE" }] }]);
+  });
+
+  it("a whole sheet: everything in it is read and waits for the person", () => {
+    const r = read(H(3, "Character: Sami Nasser"), T([["Personality", "Quiet."], ["Mood", "Sad"]]), T([HEAD, ["A.", "Free", "True", "—"], ["B.", "Free", "Maybe", "—"]]));
+    expect(r.characters).toEqual([]);
+    expect(r.rejected).toHaveLength(1);
+    expect(r.rejected[0]).toMatchObject({ kind: "sheet", name: "Sami Nasser", reasons: [{ code: "AMBIGUOUS_CHARACTER" }],
+      sheet: { ...FULL, personality: "Quiet.", facts: [{ fact: "A.", truthful: true }] },
+      inner: [{ kind: "field", person: null, label: "Mood" }, { kind: "fact", person: null, draft: { fact: "B.", truthful: null } }] });
+    for (const t of ["Character: Sami Nasser", "Personality | Quiet.", "B. | Free | Maybe | —"]) expect(r.rejected[0].original).toContain(t);
+  });
+
+  it("the second sheet of a person, and tables before any name, are whole sheets too", () => {
+    const two = read(H(3, "Character: Rami Qadri"), H(3, "Character: R. Qadri"), T([HEAD, ["A.", "Free", "True", "—"]]));
+    expect(two.rejected).toMatchObject([{ kind: "sheet", reasons: [{ code: "DUPLICATE_CHARACTER" }], sheet: { facts: [{ fact: "A." }] } }]);
+    const none = read(T([["Personality", "Quiet."]]), T([HEAD, ["A.", "Free", "True", "—"]]));
+    expect(none.rejected).toMatchObject([{ kind: "sheet", name: "", sheet: { personality: "Quiet.", facts: [{ fact: "A." }] } }]);
+  });
+
+  it("a column of the author's own is reported, not lost in silence", () => {
+    const r = sheet(T([[...HEAD, "Notes"], ["A.", "Free", "True", "—", "check this"]]));
+    expect(r.characters[0].facts).toHaveLength(1);
+    expect(r.issues).toEqual([expect.objectContaining({ level: "warning", code: "CHARACTER_TEXT_IGNORED", message: expect.stringContaining("check this") })]);
+  });
+});
+
+describe("the gate with rejected items", () => {
+  it("stays closed while one is open, even with no issue left; opens when it is removed on purpose", async () => {
+    const x: any = await extractCase(readFileSync("tests/importer/template/QADIYA_Case_Example.docx"));
+    const [q] = facts(["A fact.", "Free", "Maybe", "—"]).rejected;
+    const gate = (rejected: unknown[]) => importReadyExtractionSchema.safeParse({ ...x, issues: [], characters_rejected: rejected }).success;
+    expect([gate([]), gate([q]), gate([{ ...q, removed: true }]), gate([{ ...q, removed: true }, q])]).toEqual([true, false, true, false]);
+    expect(gate([{ ...q, removed: true, reasons: [] }])).toBe(false);      // its reasons cannot be dropped
+    expect(gate([{ ...q, removed: true, original: "" }])).toBe(false);     // nor its text
+    const { characters_rejected: _r, ...older } = x;
+    expect(importReadyExtractionSchema.parse(older).characters_rejected).toEqual([]);
   });
 });
 

@@ -10,8 +10,8 @@ const before: Record<string, string> = JSON.parse(readFileSync("tests/importer/b
 
 describe("files without character sheets", () => {
   it.each(Object.entries(before))("%s", async (file, hash) => {
-    const { characters, ...rest } = await extractCase(readFileSync(`tests/importer/${file}`));
-    expect(characters).toEqual([]);
+    const { characters, characters_rejected, ...rest } = await extractCase(readFileSync(`tests/importer/${file}`));
+    expect([characters, characters_rejected]).toEqual([[], []]);
     expect(createHash("sha256").update(JSON.stringify(rest)).digest("hex").slice(0, 32)).toBe(hash);
   });
 });
