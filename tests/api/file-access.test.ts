@@ -244,6 +244,18 @@ describe("direct links with the guard on", () => {
   it("the default app (guard not mounted yet) is unchanged", T, async () => {
     expect((await request(plain).get(`/media/${files.evidence}`)).status).toBe(200);
   });
+
+  it("the app as src/server.ts builds it (key set → guard on) refuses unsigned sensitive files and serves public ones", T, async () => {
+    const { fileSigningEnabled } = await import("../../src/utils/signedFiles.js");
+    const asServer = createApp({ protectFiles: fileSigningEnabled() });
+    clearFileAccessCache();
+    for (const name of ["hiddenEvidence", "inDevice", "hiddenPost", "unknown"]) {
+      expect((await request(asServer).get(`/media/${files[name]}`)).status, name).toBe(404);
+      expect((await request(asServer).get(`/uploads/${files[name]}`)).status, name).toBe(404);
+    }
+    expect((await request(asServer).get(`/media/${files.cover}`)).status).toBe(200);
+    expect((await request(asServer).get(`/media/${files.inDevice}?${signed(files.inDevice)}`)).status).toBe(200);
+  });
 });
 
 describe("links the API sends", () => {

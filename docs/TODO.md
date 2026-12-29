@@ -62,34 +62,38 @@ Things that must be done before they become a problem. Each item says why and wh
   (the Neon branch `test`) and refuses the endpoints of `DATABASE_URL` and `RESTORE_DATABASE_URL`
   (`tests/api/test-database.ts`), and a filter on an id that may be missing goes through a guard (`ours()`).
 
-## Signed file links (protectedFiles) — finish with Maiar
+## Signed file links (protectedFiles)
 
-Ready and tested (`tests/api/file-access.test.ts`): `src/utils/signedFiles.ts` (HMAC links, `FILE_URL_SECRET`),
-`src/middleware/protectedFiles.ts` (a sensitive file only with a valid signature, fails closed), signed links in
-`case-file.service.ts` and the admin media routes. The guard is mounted only by `createApp({ protectFiles: true })`.
-Three changes in Maiar's files are needed before it is turned on (review them with her first):
+**`FILE_URL_SECRET` is required in production.** `src/config/env-schema.ts` refuses to start when
+`NODE_ENV=production` and the key is missing, empty or weak (shorter than 32 characters, equal to `JWT_SECRET`,
+too simple, or a placeholder). The check runs when `config/env.ts` is first imported, before the app is built
+and before `listen`, and its messages name the variable, never a value
+(`tests/unit/env-schema.test.ts`, `tests/unit/env-startup.test.ts`).
+Generate it with `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`, never reuse `JWT_SECRET`.
 
-- [ ] **`storage.service.ts` → `toPublicUrl`**: return `signFileLink(link)` instead of the plain link, so every file link
-  her endpoints send (scene image, device files, pages, findings, enhance) is signed. Until then, turning the guard on
-  would break those images.
-- [ ] **`scene.service.ts` → `inspectPoint`**: when a player opens a device (DEV-/DOC-/BOOK-), record it once in
-  `progress_activity` (`action_type 'open_container'`, `points_delta 0`, `ref_evidence_id` = the device exhibit,
-  `idempotency_key 'open_container:<clue_id>'`). No migration needed.
-- [ ] **`finding.service.ts` → `loadDeviceFileForPlayer`**: also require that row for THIS player's progress
-  (device from `container_clue_id`, or the clue whose code is `collected_location` for the older seeds); otherwise 404.
-  `getPageLines`, the three device finding kinds and enhance all go through it. Keep the `is_hidden_initially` check.
-- [ ] Then: set `FILE_URL_SECRET` in `.env` (random, not `JWT_SECRET`), call `createApp({ protectFiles: true })` in
-  `src/server.ts`, and turn the six `it.todo` device tests in `file-access.test.ts` into real tests.
+With the key set, `src/server.ts` builds `createApp({ protectFiles: fileSigningEnabled() })`, so the guard is on:
+- `src/middleware/protectedFiles.ts` guards `/media` and `/uploads` before `express.static`: a sensitive file
+  (Part B, inside a device, shared with a sensitive row, a player's crop, unknown to the database) only with a
+  valid signature, else 404; a database error fails closed (404).
+- every file link the API sends is signed after its own checks (`toPublicUrl` → `signFileLink`).
+- device files: opening a device is recorded once (`lock.service.ts`, `open_container`), and
+  `loadDeviceFileForPlayer` requires it for THIS player, plus the unlock of a hidden file (404 otherwise).
+- `/api/files/:id` (Maiar's device links) checks its own JWT_SECRET signature (403) and the player's access again.
+Tested in `tests/api/file-access.test.ts` (players A and B, devices, signatures, paths).
+
+Development without the key: allowed, with a warning; signed links are OFF and only Maiar's narrow fallback
+(`middleware/protectFiles.ts`) runs: it 404s guessable (seed-named) files inside a device, and nothing else
+(`tests/api/file-access-unsigned.test.ts`). Never deploy that way.
+
 - Known limit: a signed link works for whoever holds it until it expires (6 hours). `<img>` cannot send a token.
+- Known limit: the guard compares file paths in lower case (the Windows disk is case-insensitive). On a
+  case-sensitive disk (Linux), two files that differ only by case would share one decision; uploads get
+  lower-case UUID names, so keep it that way (and use cloud storage, see "Before the deploy").
 
 ## Before the hand-in
 
-- [ ] **Hidden files must come from an endpoint that checks access, not from the open `/uploads`.**
-  → being done with signed links, see "Signed file links" above.
-  A file of a hidden item (Part B), or of an exhibit inside a locked device, can be opened by anyone who
-  has its link, because `/uploads` (and `/media`) are served without any check. The seed files have names
-  that can be guessed (`test-usb/page_1.png`). Serve these files through an endpoint that checks the
-  player's unlocks (`progress_unlocks`) before sending the file.
+- [x] **Hidden files must come from an endpoint that checks access, not from the open `/uploads`.**
+  Done with signed links, see "Signed file links" above (the key is required in production).
 
 ## Before the deploy
 
