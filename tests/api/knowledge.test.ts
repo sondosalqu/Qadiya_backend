@@ -3,7 +3,7 @@ import request from "supertest";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
 import { signToken } from "../../src/utils/jwt.js";
-import { publishFixtures, purgeTestCases } from "./fixtures.js";
+import { knowledgeVersion, publishFixtures, purgeTestCases } from "./fixtures.js";
 
 /* Character Knowledge (admin): GET /api/admin/cases/:caseId/knowledge and PUT /api/admin/persons/:personId/knowledge.
    Owner checks on every knowledge_id and reveal clue, the free / on_confront / never rules, Draft Only, admin only,
@@ -18,7 +18,9 @@ const tok: Record<string, string> = {};
 const need = (k: string) => { const v = ids[k]; if (typeof v !== "bigint") throw new Error(`fixture ${k} was not created`); return v; };
 const auth = (who: string) => ({ Authorization: `Bearer ${tok[who]}` });
 const get = (k: string, who = "admin") => request(app).get(`/api/admin/cases/${need(k)}/knowledge`).set(auth(who));
-const put = (person: string, body: object, who = "admin") => request(app).put(`/api/admin/persons/${need(person)}/knowledge`).set(auth(who)).send(body);
+/** saves as an admin who opened the page just now (character-version.test.ts covers the conflicts) */
+const put = async (person: string, body: object, who = "admin", version?: string) => request(app).put(`/api/admin/persons/${need(person)}/knowledge`).set(auth(who))
+  .set("If-Match", version ?? await knowledgeVersion(app, tok.admin, need(person), "sheet")).send(body);
 const factsOf = (person: string) => prisma.character_knowledge.findMany({ where: { person_id: need(person) }, orderBy: { knowledge_id: "asc" },
   select: { knowledge_id: true, fact_text: true, disclosure: true, is_truthful: true, reveal_clue_id: true } });
 const SECRET = `SECRET-${RUN}`;
@@ -150,11 +152,12 @@ describe("write (a draft)", () => {
     expect((await get("draft")).body.persons.find((p: any) => p.person_id === String(need("v"))).warnings).toHaveLength(1);
   });
 
-  it("two saves of the same person at the same moment: one after the other, never a mix", T, async () => {
+  it("two saves of the same person at the same moment: one is saved, the other is refused, never a mix", T, async () => {
     const one = sheet([{ fact_text: "Version one", disclosure: "free", is_truthful: true }]);
     const two = sheet([{ fact_text: "Version two A", disclosure: "free", is_truthful: true }, { fact_text: "Version two B", disclosure: "never", is_truthful: true }]);
-    const rs = await Promise.all([put("p", one), put("p", two)]);
-    for (const r of rs) expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const v = await knowledgeVersion(app, tok.admin, need("p"), "sheet");
+    const rs = await Promise.all([put("p", one, "admin", v), put("p", two, "admin", v)]);
+    expect(rs.map((r) => r.status).sort()).toEqual([200, 409]);
     const texts = (await factsOf("p")).map((f) => f.fact_text);
     expect([["Version one"], ["Version two A", "Version two B"]]).toContainEqual(texts);
   });

@@ -1,3 +1,5 @@
+import type { Express } from "express";
+import request from "supertest";
 import { prisma } from "../../src/lib/prisma.js";
 
 /* Test cases with migration v4.9 (Draft Only):
@@ -75,4 +77,13 @@ export async function purgeTestCases(sel: CaseSelector): Promise<number> {
       ? tx.$executeRaw`DELETE FROM cases WHERE case_number = ANY(${numbers}::text[]) AND case_number LIKE 'TEST-%'`
       : tx.$executeRaw`DELETE FROM cases WHERE case_number LIKE ${`${prefix}%${suffix}`} AND case_number LIKE 'TEST-%'`;
   }, { timeout: 60_000 });
+}
+
+/** What the Characters page has for one person just after it was opened: the version of one of its two parts.
+    "0…" for a person that does not exist. */
+export async function knowledgeVersion(app: Express, adminToken: string, personId: bigint, part: "sheet" | "look"): Promise<string> {
+  const p = await prisma.persons.findUnique({ where: { person_id: personId }, select: { case_id: true } });
+  if (!p) return "0".repeat(64);
+  const r = await request(app).get(`/api/admin/cases/${p.case_id}/knowledge`).set({ Authorization: `Bearer ${adminToken}` });
+  return r.body.persons.find((x: { person_id: string }) => x.person_id === String(personId))[`${part}_version`];
 }

@@ -12,5 +12,5 @@ export async function getKnowledge(req: Request, res: Response) {
 
 export async function saveKnowledge(req: Request, res: Response) {
   const { personId } = personParamsSchema.parse(req.params);
-  res.json(await knowledge.saveKnowledge(personId, knowledgeBodySchema.parse(req.body ?? {})));
+  res.json(await knowledge.saveKnowledge(personId, knowledgeBodySchema.parse(req.body ?? {}), req.get("If-Match")));
 }

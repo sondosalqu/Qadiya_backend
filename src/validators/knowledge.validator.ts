@@ -43,7 +43,10 @@ export type Appearance = z.infer<typeof appearanceSchema>;
 //   facts            when sent, the whole list: facts not listed are deleted
 //   voice_name       a voice name, or null = the default voice
 //   appearance       the whole look (replaces the old one), or null / {} = no look (neutral figure)
-// so the voice or the look alone can be saved without touching the facts or the personality
+// so the voice or the look alone can be saved without touching the facts or the personality.
+// One request saves one part, because If-Match has the version of one part: the sheet (personality, speaking style,
+// facts) or the look (voice, appearance).
+export const isLook = (b: { voice_name?: unknown; appearance?: unknown }) => b.voice_name !== undefined || b.appearance !== undefined;
 export const knowledgeBodySchema = z.object({
   personality_prompt: text(4000).optional(),
   speaking_style: text(1000).optional(),
@@ -52,6 +55,8 @@ export const knowledgeBodySchema = z.object({
   appearance: appearanceSchema.nullable().optional()
     .transform((a) => (a === undefined ? undefined : a === null || Object.keys(a).length === 0 ? null : a)),
 }).strict()
-  .refine((b) => Object.values(b).some((v) => v !== undefined), { message: "Nothing to save" });
+  .refine((b) => Object.values(b).some((v) => v !== undefined), { message: "Nothing to save" })
+  .refine((b) => !(isLook(b) && (b.personality_prompt !== undefined || b.speaking_style !== undefined || b.facts !== undefined)),
+    { message: "Save the character sheet and the voice/look in two requests: each has its own version" });
 
 export type KnowledgeInput = z.infer<typeof knowledgeBodySchema>;

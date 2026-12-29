@@ -74,7 +74,7 @@ describe("GET /api/admin/cases (the drafts)", () => {
     const order = async () => (await get("")).body.cases.map((c: any) => c.case_id).filter((id: string) => id === draft || id === other);
     expect(await order()).toEqual([other, draft]);
     const person = (await get(`/${draft}/knowledge`)).body.persons[0];
-    const saved = await request(app).put(`/api/admin/persons/${person.person_id}/knowledge`).set(auth(second))
+    const saved = await request(app).put(`/api/admin/persons/${person.person_id}/knowledge`).set(auth(second)).set("If-Match", person.sheet_version)
       .send({ personality_prompt: person.personality_prompt, speaking_style: person.speaking_style, facts: person.facts.map((f: any) => ({ knowledge_id: f.knowledge_id, fact_text: f.fact_text, disclosure: f.disclosure, is_truthful: f.is_truthful, reveal_clue_id: f.reveal_clue_id ?? f.reveal_clue?.clue_id ?? null })) });
     expect(saved.status, JSON.stringify(saved.body)).toBe(200);
     expect(await order()).toEqual([draft, other]);

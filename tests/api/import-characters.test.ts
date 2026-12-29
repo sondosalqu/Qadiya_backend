@@ -267,11 +267,14 @@ describe("commit", () => {
     expect(r.status).toBe(200);
     const rami = r.body.persons.find((p: any) => p.code === "P-02");
     expect(rami.facts.map((f: any) => f.reveal_clue?.code ?? null)).toEqual([null, "CL-E03", "BOOK-DIARY-01", null]);
-    const put = await request(app).put(`/api/admin/persons/${rami.person_id}/knowledge`).set(auth(admin)).send({
-      personality_prompt: rami.personality_prompt, voice_name: "Charon", appearance: { hair_style: "short" },
+    const put = await request(app).put(`/api/admin/persons/${rami.person_id}/knowledge`).set(auth(admin)).set("If-Match", rami.sheet_version).send({
+      personality_prompt: rami.personality_prompt,
       facts: rami.facts.map((f: any) => ({ knowledge_id: f.knowledge_id, fact_text: f.fact_text, disclosure: f.disclosure, is_truthful: f.is_truthful, reveal_clue_id: f.reveal_clue?.clue_id ?? null })),
     });
     expect(put.status, JSON.stringify(put.body).slice(0, 300)).toBe(200);
+    const look = await request(app).put(`/api/admin/persons/${rami.person_id}/knowledge`).set(auth(admin)).set("If-Match", rami.look_version)
+      .send({ voice_name: "Charon", appearance: { hair_style: "short" } });
+    expect(look.status, JSON.stringify(look.body).slice(0, 300)).toBe(200);
   });
 
   it("a wrong reference writes nothing at all: no case, no clue", T, async () => {

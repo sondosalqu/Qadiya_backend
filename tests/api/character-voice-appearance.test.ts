@@ -18,7 +18,7 @@ const { prisma } = await import("../../src/lib/prisma.js");
 const { Prisma } = await import("../../src/generated/prisma/client.js");
 const { signToken } = await import("../../src/utils/jwt.js");
 const { env } = await import("../../src/config/env.js");
-const { publishFixtures, purgeTestCases } = await import("./fixtures.js");
+const { knowledgeVersion, publishFixtures, purgeTestCases } = await import("./fixtures.js");
 
 const app = createApp();
 const RUN = Math.random().toString(36).slice(2, 8).toUpperCase();
@@ -126,7 +126,8 @@ describe("v4.11 columns (draft case)", () => {
   });
 
   it("Character Knowledge still saves on a draft, and leaves the voice and the look alone", T, async () => {
-    const r = await request(app).put(`/api/admin/persons/${need("omar")}/knowledge`).set(auth("admin")).send({
+    const r = await request(app).put(`/api/admin/persons/${need("omar")}/knowledge`).set(auth("admin"))
+      .set("If-Match", await knowledgeVersion(app, tok.admin, need("omar"), "sheet")).send({
       personality_prompt: "Calm, hides his debts", speaking_style: "Short answers",
       facts: [{ knowledge_id: String(need("fact")), fact_text: "I was at the bar until ten", disclosure: "free", is_truthful: true }],
     });

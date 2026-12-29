@@ -4,7 +4,7 @@ import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
 import { signToken } from "../../src/utils/jwt.js";
 import { env } from "../../src/config/env.js";
-import { publishFixtures, purgeTestCases } from "./fixtures.js";
+import { knowledgeVersion, publishFixtures, purgeTestCases } from "./fixtures.js";
 
 /* Character Knowledge admin, v4.11: the interview voice (persons.voice_name) and the 3D look (persons.appearance)
    through GET /api/admin/cases/:caseId/knowledge and PUT /api/admin/persons/:personId/knowledge.
@@ -21,7 +21,9 @@ const tok: Record<string, string> = {};
 const need = (k: string) => { const v = ids[k]; if (typeof v !== "bigint") throw new Error(`fixture ${k} was not created`); return v; };
 const auth = (who: string) => ({ Authorization: `Bearer ${tok[who]}` });
 const get = (k: string, who = "admin") => request(app).get(`/api/admin/cases/${need(k)}/knowledge`).set(auth(who));
-const put = (person: string, body: unknown, who = "admin") => request(app).put(`/api/admin/persons/${need(person)}/knowledge`).set(auth(who)).send(body as object);
+/** saves as an admin who opened the page just now, with the version of the part the body is about */
+const put = async (person: string, body: unknown, who = "admin") => request(app).put(`/api/admin/persons/${need(person)}/knowledge`).set(auth(who))
+  .set("If-Match", await knowledgeVersion(app, tok.admin, need(person), "voice_name" in (body as object) || "appearance" in (body as object) ? "look" : "sheet")).send(body as object);
 const SECRET = `SECRET-${RUN}`;
 const LOOK = { skin_tone: "#C68642", hair_style: "short", hair_color: "#2B1D14", facial_hair: "beard", headwear: "none", glasses: true, shirt_color: "#2D4A7A" };
 

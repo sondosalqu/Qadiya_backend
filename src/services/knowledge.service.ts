@@ -2,9 +2,10 @@ import { Prisma } from "../generated/prisma/client.js";
 import { prisma } from "../lib/prisma.js";
 import { env } from "../config/env.js";
 import { HttpError } from "../utils/HttpError.js";
-import { withDraftCase } from "./draft-guard.service.js";
+import { withDraftCase, type Tx } from "./draft-guard.service.js";
+import { checkVersion, versionOf } from "./draft-version.service.js";
 import { checkReachability } from "./reachability.service.js";
-import { appearanceSchema, VOICE_NAMES, type Appearance, type KnowledgeInput } from "../validators/knowledge.validator.js";
+import { appearanceSchema, VOICE_NAMES, type Appearance, isLook, type KnowledgeInput } from "../validators/knowledge.validator.js";
 
 /* =====================================================================
    Character Knowledge (admin only): who a character is (personality, way of speaking) and what
@@ -22,6 +23,12 @@ import { appearanceSchema, VOICE_NAMES, type Appearance, type KnowledgeInput } f
 
    Admin routes only (requireRole("admin")); no player route reads character_knowledge or the
    personality. Changes run in withDraftCase (case row locked, a draft only; v4.9 refuses the rest).
+
+   A person has two parts, each with its own version and its own save (draft-version.service):
+     sheet  personality, way of speaking and the whole list of facts
+     look   the interview voice and the 3D look
+   A save of one part needs the version of that part in If-Match and never touches the other. The list of
+   facts is saved whole (a fact not sent is deleted), so this is what keeps a fact another admin added.
    ===================================================================== */
 
 
@@ -48,6 +55,21 @@ function factDto(f: FactRow, clues: Map<string, { code: string; title: string }>
   };
 }
 
+const personSelect = {
+  person_id: true, case_id: true, full_name: true, is_interrogable: true,
+  personality_prompt: true, speaking_style: true, voice_name: true, appearance: true,
+  character_knowledge: { orderBy: { knowledge_id: "asc" }, select: factSelect },
+} as const satisfies Prisma.personsSelect;
+type PersonRow = Prisma.personsGetPayload<{ select: typeof personSelect }>;
+
+// the raw values, not what the page shows of them (voiceDto and appearanceDto hide what they do not know)
+const sheetVersion = (p: PersonRow) => versionOf("character_sheet:v1", {
+  person_id: String(p.person_id), personality_prompt: p.personality_prompt, speaking_style: p.speaking_style,
+  facts: p.character_knowledge.map((f) => ({ knowledge_id: String(f.knowledge_id), fact_text: f.fact_text, disclosure: f.disclosure,
+    is_truthful: f.is_truthful, reveal_clue_id: f.reveal_clue_id === null ? null : String(f.reveal_clue_id) })),
+});
+const lookVersion = (p: PersonRow) => versionOf("character_look:v1", { person_id: String(p.person_id), voice_name: p.voice_name, appearance: p.appearance });
+
 /** a warning (not a refusal): facts for someone the player can never interview are never used */
 function personWarnings(p: { full_name: string; is_interrogable: boolean }, facts: number) {
   return !p.is_interrogable && facts > 0
@@ -55,53 +77,63 @@ function personWarnings(p: { full_name: string; is_interrogable: boolean }, fact
     : [];
 }
 
+/** both parts of one person as the admin page has them, with their versions */
+const partsDto = (p: PersonRow, clues: Map<string, { code: string; title: string }>) => ({
+  person_id: String(p.person_id),
+  personality_prompt: p.personality_prompt, speaking_style: p.speaking_style,
+  facts: p.character_knowledge.map((f) => factDto(f, clues)),
+  voice_name: voiceDto(p.voice_name), appearance: appearanceDto(p.appearance),
+  warnings: personWarnings(p, p.character_knowledge.length),
+  sheet_version: sheetVersion(p), look_version: lookVersion(p),
+});
+const clueMapOf = (clues: { clue_id: bigint; code: string; title: string }[]) => new Map(clues.map((x) => [String(x.clue_id), { code: x.code, title: x.title }]));
+
 // ---------- read ----------
+// one snapshot: a version is always the version of exactly what is sent with it
 export async function getKnowledge(caseId: bigint) {
-  const c = await prisma.cases.findUnique({ where: { case_id: caseId }, select: { case_id: true, case_number: true, title: true, publish_status: true, victim_person_id: true } });
+  return prisma.$transaction((tx) => readKnowledge(tx, caseId), { isolationLevel: "RepeatableRead", maxWait: 10_000, timeout: 30_000 });
+}
+
+async function readKnowledge(tx: Tx, caseId: bigint) {
+  const c = await tx.cases.findUnique({ where: { case_id: caseId }, select: { case_id: true, case_number: true, title: true, publish_status: true, victim_person_id: true } });
   if (!c) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
   const [persons, clues, reach] = await Promise.all([
-    prisma.persons.findMany({
+    tx.persons.findMany({
       where: { case_id: caseId },
       orderBy: [{ display_order: "asc" }, { person_id: "asc" }],
-      select: {
-        person_id: true, code: true, full_name: true, person_role: true, status_label: true, is_hidden_initially: true, is_interrogable: true,
-        personality_prompt: true, speaking_style: true, voice_name: true, appearance: true,
-        character_knowledge: { orderBy: { knowledge_id: "asc" }, select: factSelect },
-      },
+      select: { ...personSelect, code: true, person_role: true, status_label: true, is_hidden_initially: true },
     }),
-    prisma.clues.findMany({ where: { case_id: caseId }, orderBy: { code: "asc" }, select: { clue_id: true, code: true, title: true } }),
-    checkReachability(prisma, caseId),
+    tx.clues.findMany({ where: { case_id: caseId }, orderBy: { code: "asc" }, select: { clue_id: true, code: true, title: true } }),
+    checkReachability(tx, caseId),
   ]);
-  const clueMap = new Map(clues.map((x) => [String(x.clue_id), { code: x.code, title: x.title }]));
+  const clueMap = clueMapOf(clues);
   const findable = new Set(reach.findableNow);
   return {
     case: { case_id: String(c.case_id), case_number: c.case_number, title: c.title, publish_status: c.publish_status, editable: c.publish_status === "draft" },
     default_voice: env.GEMINI_TTS_DEFAULT_VOICE,                     // what a person with voice_name null speaks with
     persons: persons.map((p) => ({
-      person_id: String(p.person_id), code: p.code, full_name: p.full_name, role: p.person_role, status_label: p.status_label,
+      ...partsDto(p, clueMap),
+      code: p.code, full_name: p.full_name, role: p.person_role, status_label: p.status_label,
       hidden: p.is_hidden_initially, interrogable: p.is_interrogable, is_victim: c.victim_person_id === p.person_id,
-      personality_prompt: p.personality_prompt, speaking_style: p.speaking_style,
-      voice_name: voiceDto(p.voice_name), appearance: appearanceDto(p.appearance),
-      facts: p.character_knowledge.map((f) => factDto(f, clueMap)),
-      warnings: personWarnings(p, p.character_knowledge.length),
     })),
     // for on_confront: a confront presents a finding, so a clue nobody can make a finding with never reveals the fact
     clues: clues.map((x) => ({ clue_id: String(x.clue_id), code: x.code, title: x.title, findable: findable.has(String(x.clue_id)) })),
   };
 }
 
-// ---------- write: the character sheet of one person (a field left out stays as it is) ----------
-export async function saveKnowledge(personId: bigint, input: KnowledgeInput) {
+// ---------- write: one part of one person (a field left out stays as it is) ----------
+export async function saveKnowledge(personId: bigint, input: KnowledgeInput, ifMatch: string | undefined) {
   const owner = await prisma.persons.findUnique({ where: { person_id: personId }, select: { case_id: true } });
   if (!owner) throw new HttpError(404, "Person not found", "PERSON_NOT_FOUND");
   const caseId = owner.case_id;
 
   return withDraftCase(caseId, async (tx) => {
-    const person = await tx.persons.findUniqueOrThrow({
-      where: { person_id: personId },
-      select: { person_id: true, case_id: true, full_name: true, is_interrogable: true, character_knowledge: { select: { knowledge_id: true } } },
-    });
+    const read = () => tx.persons.findUniqueOrThrow({ where: { person_id: personId }, select: personSelect });
+    const dto = async (p: PersonRow) => partsDto(p, clueMapOf(await tx.clues.findMany({ where: { case_id: caseId }, select: { clue_id: true, code: true, title: true } })));
+    const person = await read();
     if (person.case_id !== caseId) throw new HttpError(409, "The person moved to another case", "PERSON_MOVED");   // cannot happen (v4.9), checked anyway
+    if (isLook(input)) await checkVersion(ifMatch, lookVersion(person), `The voice and look of ${person.full_name}`, () => dto(person));
+    else await checkVersion(ifMatch, sheetVersion(person), `The character sheet of ${person.full_name}`, () => dto(person));
 
     // every knowledge_id sent must be one of THIS person's facts, each once
     const facts = input.facts;                                        // undefined = the facts stay as they are
@@ -135,21 +167,7 @@ export async function saveKnowledge(personId: bigint, input: KnowledgeInput) {
       }
     }
 
-    const [saved, clues, now] = await Promise.all([
-      tx.character_knowledge.findMany({ where: { person_id: personId }, orderBy: { knowledge_id: "asc" }, select: factSelect }),
-      tx.clues.findMany({ where: { case_id: caseId }, select: { clue_id: true, code: true, title: true } }),
-      tx.persons.findUniqueOrThrow({ where: { person_id: personId }, select: { personality_prompt: true, speaking_style: true, voice_name: true, appearance: true } }),
-    ]);
-    const clueMap = new Map(clues.map((x) => [String(x.clue_id), { code: x.code, title: x.title }]));
-    return {
-      person_id: String(personId),
-      personality_prompt: now.personality_prompt,
-      speaking_style: now.speaking_style,
-      voice_name: voiceDto(now.voice_name),
-      appearance: appearanceDto(now.appearance),
-      facts: saved.map((f) => factDto(f, clueMap)),
-      warnings: personWarnings(person, saved.length),
-    };
+    return dto(await read());
   }, "Character knowledge");
 }
 
