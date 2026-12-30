@@ -287,8 +287,7 @@ async function findSame(progressId: bigint, mode: Mode, a: Resolved, b: Resolved
   return rows.find((r) => modeOf(r) === mode) ?? null;
 }
 
-const NEAR_OVERLAP = 0.75;
-const NEAR_SECONDS = 0.5;
+const SAME_MOMENT_SECONDS = 0.5;
 
 type Side = { evidenceId: bigint | null; postId: bigint | null; time: number | null; box: Box };
 
@@ -307,17 +306,15 @@ function sideOf(
   return { evidenceId, postId, time: num(time), box };
 }
 
-function close(r: Resolved, s: Side) {
+function sameSource(r: Resolved, s: Side) {
   if (r.evidenceId !== s.evidenceId || r.postId !== s.postId) return false;
   if ((r.time === null) !== (s.time === null)) return false;
-  if (r.time !== null && s.time !== null && Math.abs(r.time - s.time) > NEAR_SECONDS) return false;
-  if (isFull(r.box) && isFull(s.box)) return true;
-  return iou(r.box, s.box) >= NEAR_OVERLAP;
+  return r.time === null || s.time === null || Math.abs(r.time - s.time) <= SAME_MOMENT_SECONDS;
 }
 
 const sideKey = (s: Side) => [s.evidenceId ?? "", s.postId ?? "", s.time ?? "", s.box.x, s.box.y, s.box.w, s.box.h].join(",");
 
-async function findNear(progressId: bigint, mode: Mode, a: Resolved, b: Resolved) {
+async function paidPairKey(progressId: bigint, mode: Mode, a: Resolved, b: Resolved) {
   const pair = (x: Resolved, y: Resolved) => ({
     a_evidence_id: x.evidenceId,
     a_post_id: x.postId,
@@ -351,26 +348,13 @@ async function findNear(progressId: bigint, mode: Mode, a: Resolved, b: Resolved
     if (modeOf(row) !== mode) continue;
     const ra = sideOf(row.a_evidence_id, row.a_post_id, row.a_frame_time_sec, row.a_x, row.a_y, row.a_w, row.a_h);
     const rb = sideOf(row.b_evidence_id, row.b_post_id, row.b_frame_time_sec, row.b_x, row.b_y, row.b_w, row.b_h);
-    let flipped: boolean | null = null;
-    if (close(a, ra) && close(b, rb)) flipped = false;
-    else if (mode === "match" && close(a, rb) && close(b, ra)) flipped = true;
-    if (flipped === null) continue;
+    const same = (sameSource(a, ra) && sameSource(b, rb)) || (mode === "match" && sameSource(a, rb) && sameSource(b, ra));
+    if (!same) continue;
     const hash = createHash("sha1").update(`${mode}|${sideKey(ra)}|${sideKey(rb)}`).digest("hex").slice(0, 32);
-    if (await previousRun(progressId, `visual_comparison:${hash}`)) return { a: ra, b: rb, flipped };
+    const key = `visual_comparison:${hash}`;
+    if (await previousRun(progressId, key)) return key;
   }
   return null;
-}
-
-async function snapTo(scope: PlayerScope, src: LabSource, side: Side) {
-  const r = await resolveSource(scope, {
-    kind: src.kind,
-    id: src.id,
-    ...(side.time !== null ? { time: side.time } : {}),
-    ...(isFull(side.box) ? {} : { box: side.box }),
-  } as LabSource);
-  r.time = side.time;
-  r.box = side.box;
-  return r;
 }
 
 async function requirePoints(scope: PlayerScope) {
@@ -388,17 +372,10 @@ const inFlight = new Set<string>();
 
 export async function compare(userId: bigint, caseId: bigint, body: CompareBody) {
   const scope = await requirePlayerProgress(userId, caseId);
-  let [a, b] = await Promise.all([resolveSource(scope, body.a), resolveSource(scope, body.b)]);
+  const [a, b] = await Promise.all([resolveSource(scope, body.a), resolveSource(scope, body.b)]);
 
   const sameVideo = a.videoKey !== null && a.evidenceId === b.evidenceId;
   const mode: Mode = body.mode ?? (sameVideo ? "change" : "match");
-
-  const near = await findNear(scope.progressId, mode, a, b);
-  const flipped = near?.flipped ?? false;
-  if (near) {
-    const [srcA, srcB] = flipped ? [body.b, body.a] : [body.a, body.b];
-    [a, b] = await Promise.all([snapTo(scope, srcA, near.a), snapTo(scope, srcB, near.b)]);
-  }
 
   if (sameVideo && a.time === b.time) {
     throw new HttpError(422, "Pick two different moments of the video", "SAME_MOMENT");
@@ -410,7 +387,9 @@ export async function compare(userId: bigint, caseId: bigint, body: CompareBody)
   inFlight.add(lock);
 
   try {
-    const before = await previousRun(scope.progressId, key);
+    const exact = await previousRun(scope.progressId, key);
+    const paidKey = exact ? key : await paidPairKey(scope.progressId, mode, a, b);
+    const before = paidKey !== null;
     if (!before) await requirePoints(scope);
 
     const [cropA, cropB] = await Promise.all([cropOf(a), cropOf(b)]);
@@ -419,7 +398,7 @@ export async function compare(userId: bigint, caseId: bigint, body: CompareBody)
     const rule = await findRule(caseId, mode, a, b, result);
 
     const files: string[] = [];
-    const reuse = before ? await findSame(scope.progressId, mode, a, b) : null;
+    const reuse = exact ? await findSame(scope.progressId, mode, a, b) : null;
 
     const aKey = reuse?.a_crop_url ?? (await saveFile(cropA, "lab", "png"));
     const bKey = reuse?.b_crop_url ?? (await saveFile(cropB, "lab", "png"));
@@ -429,9 +408,16 @@ export async function compare(userId: bigint, caseId: bigint, body: CompareBody)
     let saved;
     try {
       saved = await prisma.$transaction(async (tx) => {
-        await spend(tx, scope.progressId, key, `Lab comparison: ${a.title} vs ${b.title}`);
+        await spend(tx, scope.progressId, paidKey ?? key, `Lab comparison: ${a.title} vs ${b.title}`);
 
+        const report = {
+          scores: result.scores ?? null,
+          changes: result.changes ?? [],
+          overlay: overlayKey,
+          analysis: analysisOf(mode, result),
+        };
         const data = {
+          a_adjustments: { mode, report } as Prisma.InputJsonValue,
           similarity_score: result.similarity,
           similarities: result.similarities,
           differences: result.differences,
@@ -450,7 +436,6 @@ export async function compare(userId: bigint, caseId: bigint, body: CompareBody)
                 a_y: a.box.y,
                 a_w: a.box.w,
                 a_h: a.box.h,
-                a_adjustments: { mode },
                 a_crop_url: aKey,
                 b_evidence_id: b.evidenceId,
                 b_post_id: b.postId,
@@ -477,8 +462,6 @@ export async function compare(userId: bigint, caseId: bigint, body: CompareBody)
     }
 
     const cost = before ? 0 : await costOf(caseId);
-    const viewA = sourceView(a, aKey);
-    const viewB = sourceView(b, bKey);
     return {
       comparison_id: saved.row.comparison_id.toString(),
       mode,
@@ -489,13 +472,13 @@ export async function compare(userId: bigint, caseId: bigint, body: CompareBody)
       differences: result.differences,
       changes: result.changes,
       overlay_url: toPublicUrl(overlayKey),
-      a: flipped ? viewB : viewA,
-      b: flipped ? viewA : viewB,
+      a: sourceView(a, aKey),
+      b: sourceView(b, bKey),
       time_gap_sec: a.time !== null && b.time !== null ? Math.abs(b.time - a.time) : null,
       cost_charged: cost,
       points_remaining: saved.points,
       notifications: saved.notifications,
-      already_paid: !!before,
+      already_paid: before,
       clue_found: !!rule,
       analysis: analysisOf(mode, result),
     };
@@ -543,6 +526,7 @@ const historySelect = {
   similarities: true,
   differences: true,
   saved_finding_id: true,
+  matched_rule_id: true,
   created_at: true,
   evidence_items_lab_comparisons_a_evidence_idToevidence_items: { select: { title: true } },
   evidence_items_lab_comparisons_b_evidence_idToevidence_items: { select: { title: true } },
@@ -570,8 +554,16 @@ function verdictFor(mode: Mode, score: number | null, differences: unknown) {
   return "No clear visual correspondence";
 }
 
+type Report = { scores?: Record<string, number | null> | null; changes?: unknown[]; overlay?: string | null; analysis?: string | null };
+
+function reportOf(row: { a_adjustments: Prisma.JsonValue }): Report {
+  const adj = row.a_adjustments as { report?: Report } | null;
+  return adj?.report ?? {};
+}
+
 function historyView(row: HistoryRow) {
   const mode = modeOf(row);
+  const report = reportOf(row);
   const score = row.similarity_score?.toNumber() ?? null;
   const side = (
     evTitle: string | undefined,
@@ -619,6 +611,11 @@ function historyView(row: HistoryRow) {
     time_gap_sec: a.time !== null && b.time !== null ? Math.abs(b.time - a.time) : null,
     saved_finding_id: row.saved_finding_id?.toString() ?? null,
     created_at: row.created_at,
+    scores: report.scores ?? undefined,
+    changes: report.changes ?? [],
+    overlay_url: report.overlay ? toPublicUrl(report.overlay) : null,
+    analysis: report.analysis ?? null,
+    clue_found: row.matched_rule_id !== null,
   };
 }
 
