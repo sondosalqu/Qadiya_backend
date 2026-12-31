@@ -154,13 +154,23 @@ describe("after publishing", () => {
     expect(await personRow("omar")).toEqual(before);
   });
 
-  it("the interview shows the character's voice and look; a character without them gets the default voice and no look", T, async () => {
+  it("the interview shows the character's voice and look; a character without them gets the default voice and a character of the library, the same one everywhere", T, async () => {
     const omar = await request(app).get(`/api/cases/${need("case")}/interviews/${need("omar")}`).set(auth("a"));
     expect(omar.status).toBe(200);
     expect(omar.body.person).toMatchObject({ voice_name: "Kore", appearance: LOOK });
     const old = await request(app).get(`/api/cases/${need("case")}/interviews/${need("old")}`).set(auth("a"));
     expect(old.status).toBe(200);
-    expect(old.body.person.appearance).toBeNull();
+    // nothing is written for a published case: the choice is made when it is read, and it is the same in every scene
+    expect((await personRow("old")).appearance).toBeNull();
+    const chosen = old.body.person.appearance;
+    expect(chosen).toMatchObject({ base_id: expect.any(String), sex: expect.stringMatching(/^(fe)?male$/), hair_style: expect.any(String), facial_hair: expect.any(String), glasses: expect.any(Boolean) });
+    const people = await request(app).get(`/api/cases/${need("case")}/people`).set(auth("a"));
+    const stage = await request(app).get(`/api/cases/${need("case")}/conclusion/stage`).set(auth("a"));
+    const find = (list: any[], id: bigint) => list.find((p) => p.person_id === String(id))?.appearance;
+    expect(find(people.body.people, need("old"))).toEqual(chosen);
+    expect(find(people.body.people, need("omar"))).toEqual(omar.body.person.appearance);
+    if (stage.status === 200) expect(find(stage.body.cast, need("old"))).toEqual(chosen);
+    expect(omar.body.person.appearance.base_id).not.toBe(chosen.base_id);
     expect(old.body.person.voice_name).toBe(env.GEMINI_TTS_DEFAULT_VOICE);
   });
 

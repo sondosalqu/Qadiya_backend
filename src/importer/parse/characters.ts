@@ -129,7 +129,16 @@ const LOOK_FIELDS: Record<string, string> = {          // label → key of the 3
   "skin tone": "skin_tone", "hair style": "hair_style", "hair color": "hair_color", "hair colour": "hair_color",
   "facial hair": "facial_hair", "headwear": "headwear", "headwear color": "headwear_color", "headwear colour": "headwear_color",
   "glasses": "glasses", "shirt color": "shirt_color", "shirt colour": "shirt_color",
+  "trousers color": "trousers_color", "trousers colour": "trousers_color", "character": "base_id", "sex": "sex", "build": "build",
+  "face width": "face_width", "jaw length": "jaw_length", "nose size": "nose_size", "height": "height",
 };
+const NUMBERS = new Set(["face_width", "jaw_length", "nose_size", "height"]);
+/** as written, but for what is clearly yes / no or a number ("178 cm"); the import service checks the rest */
+function lookValue(key: string, value: string): string | boolean | number {
+  if (key === "glasses" && /^(yes|no)$/i.test(value)) return /^yes$/i.test(value);
+  const n = NUMBERS.has(key) ? /^([+-]?\d+(?:\.\d+)?)(?:\s*cm)?$/i.exec(value) : null;
+  return n ? Number(n[1]) : value.toLowerCase();
+}
 const DISCLOSURE: Record<string, "free" | "on_confront" | "never"> = { "free": "free", "when confronted": "on_confront", "never": "never" };
 const TRUTH: Record<string, boolean> = { "true": true, "lie": false };       // nothing else: "False" could mean two things
 const COLUMNS = { fact: "Fact", disclosure: "Disclosure", truth: "True / Lie", by: "Revealed By" } as const;
@@ -206,7 +215,7 @@ export function parseCharacters(sections: CharacterSheetsSection[], known: Known
     const sheet: SheetContent = { personality: null, speaking_style: null, voice_name: null, appearance: null, facts: [] };
     const inner: Inner[] = [];
     const seen = new Set<string>();
-    const look: Record<string, string | boolean> = {};
+    const look: Record<string, string | boolean | number> = {};
     for (const b of blocks) {
       if (b.kind !== "table") {
         if (b.text.trim()) ignored(`"${b.text.slice(0, 60)}" is outside the tables of the sheet; it was not saved.`, where, b.text);
@@ -222,7 +231,7 @@ export function parseCharacters(sections: CharacterSheetsSection[], known: Known
           label: (row[0] ?? "").trim(), value: (row[1] ?? "").trim(), original: `${(row[0] ?? "").trim()}: ${(row[1] ?? "").trim()}`, reasons: [{ code, message }] });
         const text = TEXT_FIELDS[label], lookKey = LOOK_FIELDS[label];
         if (!text && !lookKey) {
-          refuse("UNKNOWN_CHARACTER_FIELD", `"${row[0] ?? ""}" is not a field of a character sheet. Use: Personality, Speaking Style, Voice, Skin Tone, Hair Style, Hair Color, Facial Hair, Headwear, Headwear Color, Glasses, Shirt Color.`);
+          refuse("UNKNOWN_CHARACTER_FIELD", `"${row[0] ?? ""}" is not a field of a character sheet. Use: Personality, Speaking Style, Voice, Skin Tone, Hair Style, Hair Color, Facial Hair, Headwear, Headwear Color, Glasses, Shirt Color, Trousers Color, Character, Sex, Build, Face Width, Jaw Length, Nose Size, Height.`);
           continue;
         }
         const key = text ?? lookKey;
@@ -230,7 +239,7 @@ export function parseCharacters(sections: CharacterSheetsSection[], known: Known
         seen.add(key);
         if (!value) continue;
         if (text) sheet[text] = (row[1] ?? "").trim();
-        else look[lookKey] = lookKey === "glasses" && /^(yes|no)$/i.test(value) ? /^yes$/i.test(value) : value.toLowerCase();
+        else look[lookKey] = lookValue(lookKey, value);
       }
     }
     if (Object.keys(look).length) sheet.appearance = look;

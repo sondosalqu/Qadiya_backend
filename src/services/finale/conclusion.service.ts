@@ -2,10 +2,11 @@ import type { Prisma } from "../../generated/prisma/client.js";
 import { prisma } from "../../lib/prisma.js";
 import { HttpError } from "../../utils/HttpError.js";
 import { fileUrl } from "../case-file.service.js";
+import { looksOf } from "../character-look.service.js";
 import { requirePlayerProgress, visiblePersons, visibleStatements, type PlayerScope } from "../player-access.service.js";
 import type { ConfrontInput, SaveDraftInput } from "../../validators/conclusion.validator.js";
 import {
-  accusationLine, claimLine, claimsOf, DRAFT_SCENES, eventLine, gatheringLines, replyTo, sealLines, spoken, truthLines, verdictLines,
+  accusationLine, claimLine, claimsOf, DRAFT_SCENES, eventLine, excerpt, gatheringLines, replyTo, sealLines, spoken, truthLines, verdictLines,
   type Claim, type DraftScene, type Emotion, type Line,
 } from "./lines.js";
 import { RELATION_LABELS } from "./relations.js";
@@ -162,48 +163,67 @@ async function draftLines(s: PlayerScope, row: Row | null): Promise<{ lines: Lin
   };
 }
 
+/** the people in the hall as they look in every other scene */
+async function castOf(s: PlayerScope) {
+  const [looks, people] = await Promise.all([
+    looksOf(prisma, s.caseId),
+    prisma.persons.findMany({
+      where: castWhere(s), orderBy: [{ display_order: "asc" }, { person_id: "asc" }],
+      select: { person_id: true, full_name: true, person_role: true, status_label: true, relation_to_victim: true, age: true, occupation: true, photo_url: true },
+    }),
+  ]);
+  return people.map((p) => ({
+    person_id: id(p.person_id), full_name: p.full_name, person_role: p.person_role, status_label: p.status_label,
+    relation_to_victim: p.relation_to_victim, age: p.age, occupation: p.occupation, photo_url: fileUrl(p.photo_url), appearance: looks.get(id(p.person_id))?.look ?? null,
+  }));
+}
+const caseHead = (s: PlayerScope) => prisma.cases.findUniqueOrThrow({ where: { case_id: s.caseId }, select: { title: true, case_number: true } });
+
 /** GET /api/cases/:caseId/conclusion/stage — everything the hall needs before the submit */
 export async function getStage(userId: bigint, caseId: bigint) {
   const s = await requirePlayerProgress(userId, caseId);
   const row = await readRow(prisma, s);
   if (row?.submitted_at) throw alreadySubmitted();
-  const [draft, people, findings, events, connections, ready, { lines, claims }] = await Promise.all([
+  const [draft, kase, people, findings, events, connections, ready, { lines, claims }] = await Promise.all([
     liveDraft(s, row),
-    prisma.persons.findMany({
-      where: castWhere(s), orderBy: [{ display_order: "asc" }, { person_id: "asc" }],
-      select: { person_id: true, full_name: true, person_role: true, status_label: true, relation_to_victim: true, age: true, occupation: true, photo_url: true, appearance: true },
-    }),
+    caseHead(s),
+    castOf(s),
     prisma.findings.findMany({ where: { progress_id: s.progressId }, select: findingSelect, orderBy: { evidence_id: "asc" } }),
     prisma.timeline_events.findMany({
       where: { progress_id: s.progressId }, orderBy: [{ event_time: "asc" }, { event_id: "asc" }],
-      select: { event_id: true, title: true, event_time: true, event_time_end: true, time_precision: true, linked_person_id: true, src_evidence_id: true },
+      select: { event_id: true, title: true, event_time: true, event_time_end: true, time_precision: true, linked_person_id: true, src_evidence_id: true, evidence_items: { select: { thumbnail_url: true, file_url: true } } },
     }),
     ownConnections(prisma, s),
     hasSolution(caseId),
     draftLines(s, row),
   ]);
-  const cast = new Set(people.map((p) => id(p.person_id)));
+  const cast = new Set(people.map((p) => p.person_id));
   return {
     draft,
     can_be_concluded: ready,
-    cast: people.map((p) => ({
-      person_id: id(p.person_id), full_name: p.full_name, person_role: p.person_role, status_label: p.status_label,
-      relation_to_victim: p.relation_to_victim, age: p.age, occupation: p.occupation, photo_url: fileUrl(p.photo_url), appearance: p.appearance,
-    })),
+    case: kase,
+    cast: people,
     findings: findings.map((f) => ({ finding_id: id(f.evidence_id), display_code: f.display_code, title: f[findingItem].title, image_url: fileUrl(f.crop_url ?? f[findingItem].thumbnail_url ?? f[findingItem].file_url) })),
     events: events.map((e) => ({
       event_id: id(e.event_id), title: e.title, event_time: e.event_time.toISOString(), event_time_end: e.event_time_end?.toISOString() ?? null, time_precision: e.time_precision,
       person_id: e.linked_person_id !== null && cast.has(id(e.linked_person_id)) ? id(e.linked_person_id) : null,
       evidence_id: e.src_evidence_id === null ? null : id(e.src_evidence_id),
+      image_url: fileUrl(e.evidence_items?.thumbnail_url ?? e.evidence_items?.file_url),
     })),
-    connections: connections.map((c) => ({ connection_id: id(c.connection_id), from_node_id: id(c.from_node_id), to_node_id: id(c.to_node_id), relation_type: c.relation_type, custom_label: c.custom_label })),
+    connections: connections.map((c) => ({ connection_id: id(c.connection_id), from_node_id: id(c.from_node_id), to_node_id: id(c.to_node_id), from: nodeName(c[fromNode]), to: nodeName(c[toNode]), relation_type: c.relation_type, custom_label: c.custom_label })),
     relation_labels: RELATION_LABELS.map((r) => r.label),
     claims: Object.fromEntries([...claims].map(([pid, c]) => [pid, c.claims.map((x) => ({ claim_key: x.key, text: x.text, source: x.source }))])),
     lines,
   };
 }
 
-const endSelect = { person_id: true, evidence_id: true } as const;
+const endSelect = {
+  person_id: true, evidence_id: true, note_label: true, persons: { select: { full_name: true } }, evidence_items: { select: { title: true } }, timeline_events: { select: { title: true } },
+  police_observations: { select: { description: true } }, statements: { select: { persons: { select: { full_name: true } } } },
+} as const satisfies Prisma.board_nodesSelect;
+/** a card of the player's own board, in words */
+const nodeName = (n: Prisma.board_nodesGetPayload<{ select: typeof endSelect }>) =>
+  n.persons?.full_name ?? n.evidence_items?.title ?? n.timeline_events?.title ?? n.note_label ?? (n.statements ? `Statement of ${n.statements.persons?.full_name ?? "a person"}` : n.police_observations ? excerpt(n.police_observations.description, 80) : "Record");
 const ownConnections = (db: Db, s: PlayerScope, only?: bigint[]) => db.board_connections.findMany({
   where: { progress_id: s.progressId, ...(only ? { connection_id: { in: only } } : {}) }, orderBy: { connection_id: "asc" },
   select: { connection_id: true, from_node_id: true, to_node_id: true, relation_type: true, custom_label: true, [fromNode]: { select: endSelect }, [toNode]: { select: endSelect } },
@@ -475,10 +495,13 @@ async function toResult(row: Row, s: PlayerScope) {
   const d = row.result_details as unknown as ResultDetails;
   if (!row.submitted_at || d?.kind !== "result") throw new Error("finale: a submitted conclusion has no result");
   const pictures = await prisma.findings.findMany({ where: { progress_id: s.progressId, evidence_id: { in: big(d.evidence.chosen.map((f) => f.finding_id)) } }, select: findingSelect });
+  const [kase, cast] = await Promise.all([caseHead(s), castOf(s)]);
   const url = new Map(pictures.map((f) => [id(f.evidence_id), fileUrl(f.crop_url ?? f[findingItem].thumbnail_url ?? f[findingItem].file_url)]));
   const { kind: _kind, v: _v, ...rest } = d;
   return {
     submitted_at: row.submitted_at.toISOString(),
+    case: kase,
+    cast,                       // the ending is played by the same people, also when it is opened again later
     scores: {
       overall: row.overall_score!.toNumber(), people: row.score_people?.toNumber() ?? null, evidence: row.score_evidence?.toNumber() ?? null,
       timeline: row.score_timeline?.toNumber() ?? null, relationships: row.score_relationships?.toNumber() ?? null, efficiency: row.score_efficiency?.toNumber() ?? null,

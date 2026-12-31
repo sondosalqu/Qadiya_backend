@@ -188,11 +188,11 @@ describe("containers", () => {
   });
 });
 
-describe("the Forensic Lab (designed, not built yet)", () => {
-  it("an item reached only through a comparison is not ready: DEPENDS_ON_LAB", () => {
+describe("the Forensic Lab", () => {
+  it.each([[true, []], [false, ["CRITICAL_CLUE_UNREACHABLE", "UNREACHABLE"]]])("an item reached only through a comparison; both sides have an image: %s", (comparable, expected) => {
     const g = graph();
-    const ev = g.item("evidence");
-    const post = g.item("post", { personIds: [g.person().id] });
+    const ev = g.item("evidence", { comparable: true });
+    const post = g.item("post", { personIds: [g.person().id], comparable });
     const ra = g.region(null, { kind: "evidence", id: ev.id });
     const rb = g.region(null, { kind: "post", id: post.id });
     const c = g.clue("CL-MATCH");
@@ -202,10 +202,9 @@ describe("the Forensic Lab (designed, not built yet)", () => {
     g.rule("clue_found", c, target);
     g.criticalClueIds.push(c);
     const r = solveReachability(g);
-    expect(codes(r)).toEqual(["DEPENDS_ON_LAB", "DEPENDS_ON_LAB"]);
-    expect(r.problems.map((p) => p.message).join(" ")).toMatch(/Forensic Lab \(not built yet\)/);
-    expect(r.reachable.designed).toContain(`person:${target.id}`);
-    expect(r.reachable.now).not.toContain(`person:${target.id}`);
+    expect(codes(r)).toEqual(expected);
+    expect(r.findableNow.includes(c)).toBe(comparable);
+    expect(r.reachable.now.includes(`person:${target.id}`)).toBe(comparable);
   });
 });
 

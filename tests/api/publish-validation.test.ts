@@ -132,7 +132,7 @@ describe("publish-check (read only) and publish", () => {
     expect(await status(o)).toBe("draft");
   });
 
-  it("a hidden item reached only through the Forensic Lab is not ready (DEPENDS_ON_LAB)", T, async () => {
+  it("a hidden item reached only through the Forensic Lab is ready: the player can make the comparison", T, async () => {
     const o = await readyCase("lab");
     const c = o.case;
     const ev = (await prisma.evidence_items.create({ data: { case_id: c, origin_type: "police", media_type: "image", code: "E-01", title: "Glove", file_url: "/media/pv-e.jpg" }, select: { evidence_id: true } })).evidence_id;
@@ -143,9 +143,8 @@ describe("publish-check (read only) and publish", () => {
     const hidden = (await prisma.police_observations.create({ data: { case_id: c, description: "Same glove", is_hidden_initially: true }, select: { observation_id: true } })).observation_id;
     await prisma.unlock_rules.create({ data: { case_id: c, trigger_type: "clue_found", trigger_clue_id: match, unlock_observation_id: hidden } });
     const r = await check(o);
-    expect(codesOf(r.body.problems)).toEqual(["DEPENDS_ON_LAB"]);
-    expect(r.body.problems[0].message).toMatch(/Forensic Lab \(not built yet\)/);
-    expect((await publish(o)).status).toBe(422);
+    expect(r.body.problems).toEqual([]);
+    expect((await publish(o)).status).toBe(200);
   });
 
   it("warnings do not block: a person who can be interviewed but has no personality or knowledge yet", T, async () => {

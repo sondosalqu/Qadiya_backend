@@ -5,7 +5,8 @@ import { HttpError } from "../utils/HttpError.js";
 import { withDraftCase, type Tx } from "./draft-guard.service.js";
 import { checkVersion, versionOf } from "./draft-version.service.js";
 import { checkReachability } from "./reachability.service.js";
-import { appearanceSchema, VOICE_NAMES, type Appearance, isLook, type KnowledgeInput } from "../validators/knowledge.validator.js";
+import { looksOf, savedLook } from "./character-look.service.js";
+import { VOICE_NAMES, isLook, type KnowledgeInput } from "../validators/knowledge.validator.js";
 
 /* =====================================================================
    Character Knowledge (admin only): who a character is (personality, way of speaking) and what
@@ -35,12 +36,6 @@ import { appearanceSchema, VOICE_NAMES, type Appearance, isLook, type KnowledgeI
 const factSelect = { knowledge_id: true, fact_text: true, disclosure: true, is_truthful: true, reveal_clue_id: true } as const;
 type FactRow = { knowledge_id: bigint; fact_text: string; disclosure: string; is_truthful: boolean; reveal_clue_id: bigint | null };
 
-/** the stored look as the admin page sees it: only the keys of Mayar's CharacterAppearance (anything else is dropped) */
-function appearanceDto(v: unknown): Appearance | null {
-  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
-  const parsed = appearanceSchema.safeParse(Object.fromEntries(Object.entries(v).filter(([k]) => k in appearanceSchema.shape)));
-  return parsed.success && Object.keys(parsed.data).length ? parsed.data : null;
-}
 /** the stored voice: one of the interview voices, else null (the interview then uses the default voice) */
 const voiceDto = (v: string | null) => (v !== null && VOICE_NAMES.includes(v) ? v : null);
 
@@ -62,7 +57,7 @@ const personSelect = {
 } as const satisfies Prisma.personsSelect;
 type PersonRow = Prisma.personsGetPayload<{ select: typeof personSelect }>;
 
-// the raw values, not what the page shows of them (voiceDto and appearanceDto hide what they do not know)
+// the raw values, not what the page shows of them (voiceDto and savedLook hide what they do not know)
 const sheetVersion = (p: PersonRow) => versionOf("character_sheet:v1", {
   person_id: String(p.person_id), personality_prompt: p.personality_prompt, speaking_style: p.speaking_style,
   facts: p.character_knowledge.map((f) => ({ knowledge_id: String(f.knowledge_id), fact_text: f.fact_text, disclosure: f.disclosure,
@@ -82,7 +77,7 @@ const partsDto = (p: PersonRow, clues: Map<string, { code: string; title: string
   person_id: String(p.person_id),
   personality_prompt: p.personality_prompt, speaking_style: p.speaking_style,
   facts: p.character_knowledge.map((f) => factDto(f, clues)),
-  voice_name: voiceDto(p.voice_name), appearance: appearanceDto(p.appearance),
+  voice_name: voiceDto(p.voice_name), appearance: savedLook(p.appearance),
   warnings: personWarnings(p, p.character_knowledge.length),
   sheet_version: sheetVersion(p), look_version: lookVersion(p),
 });
@@ -97,11 +92,12 @@ export async function getKnowledge(caseId: bigint) {
 async function readKnowledge(tx: Tx, caseId: bigint) {
   const c = await tx.cases.findUnique({ where: { case_id: caseId }, select: { case_id: true, case_number: true, title: true, publish_status: true, victim_person_id: true } });
   if (!c) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
-  const [persons, clues, reach] = await Promise.all([
+  const [looks, persons, clues, reach] = await Promise.all([
+    looksOf(tx, caseId),
     tx.persons.findMany({
       where: { case_id: caseId },
       orderBy: [{ display_order: "asc" }, { person_id: "asc" }],
-      select: { ...personSelect, code: true, person_role: true, status_label: true, is_hidden_initially: true },
+      select: { ...personSelect, code: true, age: true, person_role: true, status_label: true, is_hidden_initially: true },
     }),
     tx.clues.findMany({ where: { case_id: caseId }, orderBy: { code: "asc" }, select: { clue_id: true, code: true, title: true } }),
     checkReachability(tx, caseId),
@@ -114,6 +110,9 @@ async function readKnowledge(tx: Tx, caseId: bigint) {
     persons: persons.map((p) => ({
       ...partsDto(p, clueMap),
       code: p.code, full_name: p.full_name, role: p.person_role, status_label: p.status_label,
+      age: p.age,
+      // how the game shows them now: `appearance` with the model of the library filled in (sex_known false = nobody said it)
+      look: looks.get(String(p.person_id))!.look, sex_known: looks.get(String(p.person_id))!.sexKnown,
       hidden: p.is_hidden_initially, interrogable: p.is_interrogable, is_victim: c.victim_person_id === p.person_id,
     })),
     // for on_confront: a confront presents a finding, so a clue nobody can make a finding with never reveals the fact

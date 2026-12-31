@@ -20,9 +20,9 @@ import type { Tx } from "./draft-guard.service.js";
      visibility of linked records       → a statement / post shows with its author, a connection with
                                           both people (player-access.service, case-file.service)
 
-   Twice: "now" (what the API can do today) and "designed" (plus the Forensic Lab, whose API is not
-   built yet: comparison_rules, and regions on visible exhibits and posts). A Part B item or a
-   critical clue reached only by design depends on the Lab, so the case is not ready to play.
+     a comparison rule                 → its clue is found (and saved as a finding) when both its regions can be
+                                          put on the Forensic Lab's table: a visible exhibit or post with an image,
+                                          a file of an opened container, or a finding made on a scene (lab.service)
 
    Part C never reaches the player (the importer keeps it in solution_* only): it is not an item here;
    its critical clues (solution_clues.importance = 'critical') must be findable.
@@ -39,6 +39,7 @@ export interface GItem {
   personIds?: string[];                               // statement / post: its author; connection: both people
   containerClueId?: string | null;                    // evidence inside a container (USB, laptop, diary, CCTV …)
   text?: string;                                      // what the player can read on it (to look for a password)
+  comparable?: boolean;                               // evidence / post: has an image or a video, so the Lab can show it
 }
 export interface GPerson { id: string; interrogable: boolean; hasPersonality: boolean }
 export interface GClue { id: string; code: string; container: "device" | "document" | "book" | "cctv" | null; password: string | null }
@@ -55,12 +56,11 @@ export interface Finding { code: string; message: string; kind?: ItemKind | "clu
 export interface ReachabilityResult {
   problems: Finding[];
   warnings: Finding[];
-  reachable: { now: Key[]; designed: Key[] };
-  /** clue ids a FINDING can be made with today (what a confront can present) */
+  reachable: { now: Key[] };
+  /** clue ids a FINDING can be made with (what a confront can present), the Lab's comparisons included */
   findableNow: string[];
 }
 
-interface Mode { lab: boolean }
 interface State {
   revealed: Set<Key>;          // shown from the start or revealed by a fired rule (raw)
   visible: Set<Key>;           // what the player really sees (author / people / container rules applied)
@@ -73,9 +73,10 @@ interface State {
 }
 
 /* ---------------------------------------------------------------- the play */
-function play(g: CaseGraph, mode: Mode): State {
+function play(g: CaseGraph): State {
   const persons = new Map(g.persons.map((p) => [p.id, p]));
   const clues = new Map(g.clues.map((c) => [c.id, c]));
+  const comparable = new Set(g.items.filter((i) => i.comparable).map((i) => key(i.kind, i.id)));
   const s: State = {
     revealed: new Set(g.items.filter((i) => !i.hidden).map((i) => key(i.kind, i.id))),
     visible: new Set(), scenes: new Set(), opened: new Set(), files: new Set(), found: new Set(), findable: new Set(), fired: new Set(),
@@ -87,16 +88,17 @@ function play(g: CaseGraph, mode: Mode): State {
     if (i.kind === "evidence" && i.containerClueId) return false;                         // a file is opened, not seen on the Evidence page
     return true;
   };
-  /** a region the player can use to make a finding (and, by design, to compare in the Lab) */
+  /** a region the player can use to make a finding (lab: … or to compare in the Lab) */
   const usable = (r: GRegion, lab: boolean): boolean => {
     if (r.on.kind === "scene") return s.scenes.has(r.on.id);
     if (r.on.kind === "evidence") {
       if (s.files.has(r.on.id)) return true;
-      return lab && s.visible.has(key("evidence", r.on.id));                             // the Lab compares exhibits it can show
+      return lab && comparable.has(key("evidence", r.on.id)) && s.visible.has(key("evidence", r.on.id));
     }
-    return lab && s.visible.has(key("post", r.on.id));                                    // posts: only the Lab
+    return lab && comparable.has(key("post", r.on.id)) && s.visible.has(key("post", r.on.id));   // posts: only the Lab
   };
 
+  const region = new Map(g.regions.map((x) => [x.id, x]));
   for (let changed = true; changed;) {
     changed = false;
     const add = (set: Set<string>, v: string) => { if (!set.has(v)) { set.add(v); changed = true; } };
@@ -111,12 +113,9 @@ function play(g: CaseGraph, mode: Mode): State {
       add(s.findable, r.clueId);                                                                  // a finding can be saved there
       add(s.found, r.clueId);
     }
-    if (mode.lab) {
-      const byId = new Map(g.regions.map((r) => [r.id, r]));
-      for (const cmp of g.comparisons) {
-        const a = byId.get(cmp.regionA), b = byId.get(cmp.regionB);
-        if (a && b && usable(a, true) && usable(b, true)) { add(s.findable, cmp.clueId); add(s.found, cmp.clueId); }
-      }
+    for (const cmp of g.comparisons) {
+      const a = region.get(cmp.regionA), b = region.get(cmp.regionB);
+      if (a && b && usable(a, true) && usable(b, true)) { add(s.findable, cmp.clueId); add(s.found, cmp.clueId); }
     }
     for (const i of g.items) {
       if (i.kind !== "evidence" || !i.containerClueId || !s.opened.has(i.containerClueId)) continue;
@@ -139,8 +138,7 @@ const KIND_WORD: Record<ItemKind, string> = {
 };
 
 export function solveReachability(g: CaseGraph): ReachabilityResult {
-  const now = play(g, { lab: false });
-  const designed = play(g, { lab: true });
+  const now = play(g);
   const items = new Map(g.items.map((i) => [key(i.kind, i.id), i]));
   const clues = new Map(g.clues.map((c) => [c.id, c]));
   const persons = new Map(g.persons.map((p) => [p.id, p]));
@@ -156,15 +154,15 @@ export function solveReachability(g: CaseGraph): ReachabilityResult {
   const reached = (s: State, i: GItem) => i.kind === "evidence" && i.containerClueId ? s.files.has(i.id) : s.visible.has(key(i.kind, i.id));
   const rulesFor = (i: GItem) => g.rules.filter((r) => r.target.kind === i.kind && r.target.id === i.id);
 
-  /** why a rule never fires (by design) */
+  /** why a rule never fires */
   const whyNot = (r: GRule): string => {
     if (r.type === "confront") {
       const p = r.personId ? persons.get(r.personId) : undefined;
       const pi = r.personId ? items.get(key("person", r.personId)) : undefined;
       if (!p || !pi) return "its person is not in the case";
       if (!p.interrogable) return `${pi.label} cannot be interviewed`;
-      if (!designed.visible.has(key("person", p.id))) return `${pi.label} is never shown to the player`;
-      if (!designed.findable.has(r.clueId)) return `no finding can be made with clue ${clueName(r.clueId)}${regionWhy(r.clueId)}`;
+      if (!now.visible.has(key("person", p.id))) return `${pi.label} is never shown to the player`;
+      if (!now.findable.has(r.clueId)) return `no finding can be made with clue ${clueName(r.clueId)}${regionWhy(r.clueId)}`;
       return "it cannot fire";
     }
     return `clue ${clueName(r.clueId)} can never be found${regionWhy(r.clueId)}`;
@@ -176,7 +174,7 @@ export function solveReachability(g: CaseGraph): ReachabilityResult {
       const i = items.get(key(r.on.kind === "scene" ? "scene" : r.on.kind, r.on.id));
       return i ? name(i) : `${r.on.kind} #${r.on.id}`;
     }))];
-    return ` (its regions are on ${where.join(", ")}, which the player never reaches${rs.some((r) => r.on.kind !== "scene") ? " or cannot select in today" : ""})`;
+    return ` (its regions are on ${where.join(", ")}, which the player never reaches${rs.some((r) => r.on.kind !== "scene") ? " or cannot select in" : ""})`;
   };
 
   // ---- 1. every item must be reached now: Part B through a rule, never only through the Lab
@@ -189,9 +187,7 @@ export function solveReachability(g: CaseGraph): ReachabilityResult {
     const at = { kind: i.kind, id: i.id, item_code: i.code };
     if (i.hidden && !rulesFor(i).length) {
       problems.push({ code: "HIDDEN_WITHOUT_UNLOCK_RULE", ...at, message: `hidden ${name(i)} has no unlock rule that reveals it` });
-    } else if (reached(designed, i)) {
-      problems.push({ code: "DEPENDS_ON_LAB", ...at, message: `${what} can only be reached through the Forensic Lab (not built yet)` });
-    } else if (designed.revealed.has(key(i.kind, i.id))) {
+    } else if (now.revealed.has(key(i.kind, i.id))) {
       // shown from the start or its rule fires, but the player still never gets it
       if (fileOf) problems.push({ code: "CONTAINER_NEVER_OPENED", ...at, message: `${what} is inside ${fileOf.code}, which the player can never open (no region of it on a scene the player sees)` });
       else problems.push({ code: "LINKED_PERSON_NEVER_VISIBLE", ...at,
@@ -225,7 +221,7 @@ export function solveReachability(g: CaseGraph): ReachabilityResult {
     const k = key(i.kind, i.id);
     const reasons = rulesFor(i).map((r) => `rule #${r.id} (${r.type}): ${whyNot(r)}`);
     const box = i.kind === "evidence" && i.containerClueId ? clues.get(i.containerClueId) : undefined;
-    if (box && !designed.opened.has(box.id)) reasons.push(`and it is inside ${box.code}, which never opens`);
+    if (box && !now.opened.has(box.id)) reasons.push(`and it is inside ${box.code}, which never opens`);
     const cycle = inCycle.get(k);
     if (cycle) {
       const chain = cycle.map((c) => { const x = items.get(c)!; return x.code ?? x.label; });
@@ -239,8 +235,7 @@ export function solveReachability(g: CaseGraph): ReachabilityResult {
   // ---- 3. the critical clues of the solution (Part C): a finding with each must be possible
   for (const id of g.criticalClueIds) {
     if (now.findable.has(id)) continue;
-    if (designed.findable.has(id)) problems.push({ code: "DEPENDS_ON_LAB", kind: "clue", id, item_code: clueName(id), message: `critical clue ${clueName(id)} can only be found through the Forensic Lab (not built yet)` });
-    else problems.push({ code: "CRITICAL_CLUE_UNREACHABLE", kind: "clue", id, item_code: clueName(id), message: `critical clue ${clueName(id)} of the solution can never be found${regionWhy(id)}` });
+    problems.push({ code: "CRITICAL_CLUE_UNREACHABLE", kind: "clue", id, item_code: clueName(id), message: `critical clue ${clueName(id)} of the solution can never be found${regionWhy(id)}` });
   }
 
   // ---- 4. warnings: rules that never fire although their target is reached another way, containers, locks
@@ -279,7 +274,7 @@ export function solveReachability(g: CaseGraph): ReachabilityResult {
       message: `${pi?.label ?? "a person"} reveals a fact when confronted with ${clueName(k.revealClueId)}, but no finding can be made with that clue` });
   }
 
-  return { problems, warnings, findableNow: [...now.findable], reachable: { now: [...now.visible, ...[...now.files].map((f) => key("evidence", f))], designed: [...designed.visible, ...[...designed.files].map((f) => key("evidence", f))] } };
+  return { problems, warnings, findableNow: [...now.findable], reachable: { now: [...now.visible, ...[...now.files].map((f) => key("evidence", f))]} };
 
 }
 
@@ -308,16 +303,19 @@ function stronglyConnected(graph: Map<Key, Set<Key>>): Key[][] {
 const CONTAINER: Record<string, GClue["container"]> = { "DEV-": "device", "DOC-": "document", "BOOK-": "book", "CCTV-": "cctv" };
 const containerOf = (code: string): GClue["container"] => Object.entries(CONTAINER).find(([p]) => code.startsWith(p))?.[1] ?? null;   // same rule as scene.service containerKind
 
+/** what lab.service puts on its table: a video (one frame of it) or an image file */
+const canCompare = (media: string | null, file: string | null) => !!file && (media === "video" || /\.(png|jpe?g|webp)(\?.*)?$/i.test(file));
+
 /** Everything the analysis needs, read with the publish transaction (the case row is locked by it). */
 export async function loadCaseGraph(db: Tx | typeof prisma, caseId: bigint): Promise<CaseGraph> {
   const s = (v: bigint | null) => (v === null ? null : String(v));
   const [persons, evidence, statements, reports, observations, posts, scenes, connections, clues, regions, rules, comparisons, critical, knowledge] = await Promise.all([
     db.persons.findMany({ where: { case_id: caseId }, select: { person_id: true, code: true, full_name: true, is_hidden_initially: true, is_interrogable: true, personality_prompt: true, bio: true, stated_alibi: true } }),
-    db.evidence_items.findMany({ where: { case_id: caseId, origin_type: "police" }, select: { evidence_id: true, code: true, title: true, description: true, is_hidden_initially: true, container_clue_id: true } }),
+    db.evidence_items.findMany({ where: { case_id: caseId, origin_type: "police" }, select: { evidence_id: true, media_type: true, file_url: true, code: true, title: true, description: true, is_hidden_initially: true, container_clue_id: true } }),
     db.statements.findMany({ where: { case_id: caseId }, select: { statement_id: true, title: true, statement_text: true, is_hidden_initially: true, person_id: true } }),
     db.police_reports.findMany({ where: { case_id: caseId }, select: { report_id: true, title: true, content: true, is_hidden_initially: true } }),
     db.police_observations.findMany({ where: { case_id: caseId }, select: { observation_id: true, description: true, is_hidden_initially: true } }),
-    db.social_posts.findMany({ where: { case_id: caseId }, select: { post_id: true, code: true, caption: true, is_hidden_initially: true, person_id: true } }),
+    db.social_posts.findMany({ where: { case_id: caseId }, select: { post_id: true, code: true, caption: true, image_url: true, is_hidden_initially: true, person_id: true } }),
     db.crime_scenes.findMany({ where: { case_id: caseId }, select: { scene_id: true, code: true, title: true, is_hidden_initially: true } }),
     db.person_connections.findMany({ where: { case_id: caseId }, select: { connection_id: true, relation_label: true, is_hidden_initially: true, person_a_id: true, person_b_id: true } }),
     db.clues.findMany({ where: { case_id: caseId }, select: { clue_id: true, code: true } }),
@@ -345,11 +343,11 @@ export async function loadCaseGraph(db: Tx | typeof prisma, caseId: bigint): Pro
   return {
     items: [
       ...persons.map((p) => ({ kind: "person" as const, id: String(p.person_id), code: p.code, label: p.full_name, hidden: p.is_hidden_initially, text: join(p.bio, p.stated_alibi) })),
-      ...evidence.map((e) => ({ kind: "evidence" as const, id: String(e.evidence_id), code: e.code, label: e.title, hidden: e.is_hidden_initially, containerClueId: s(e.container_clue_id), text: join(e.title, e.description) })),
+      ...evidence.map((e) => ({ kind: "evidence" as const, id: String(e.evidence_id), code: e.code, label: e.title, hidden: e.is_hidden_initially, containerClueId: s(e.container_clue_id), text: join(e.title, e.description), comparable: canCompare(e.media_type, e.file_url) })),
       ...statements.map((x) => ({ kind: "statement" as const, id: String(x.statement_id), code: null, label: x.title ?? "statement", hidden: x.is_hidden_initially, personIds: [String(x.person_id)], text: x.statement_text })),
       ...reports.map((x) => ({ kind: "report" as const, id: String(x.report_id), code: null, label: x.title, hidden: x.is_hidden_initially, text: x.content })),
       ...observations.map((x) => ({ kind: "observation" as const, id: String(x.observation_id), code: null, label: x.description.slice(0, 60), hidden: x.is_hidden_initially, text: x.description })),
-      ...posts.map((x) => ({ kind: "post" as const, id: String(x.post_id), code: x.code, label: "post", hidden: x.is_hidden_initially, personIds: [String(x.person_id)], text: x.caption ?? "" })),
+      ...posts.map((x) => ({ kind: "post" as const, id: String(x.post_id), code: x.code, label: "post", hidden: x.is_hidden_initially, personIds: [String(x.person_id)], text: x.caption ?? "", comparable: !!x.image_url })),
       ...scenes.map((x) => ({ kind: "scene" as const, id: String(x.scene_id), code: x.code, label: x.title, hidden: x.is_hidden_initially })),
       ...connections.map((x) => ({ kind: "connection" as const, id: String(x.connection_id), code: null, label: x.relation_label, hidden: x.is_hidden_initially, personIds: [String(x.person_a_id), String(x.person_b_id)] })),
     ],

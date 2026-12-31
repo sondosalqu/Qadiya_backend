@@ -12,6 +12,7 @@ import { mediaUrlsOf } from "./case-media.service.js";
 import { withDraftCase } from "./draft-guard.service.js";
 import { removeUnreferenced } from "./file-refs.service.js";
 import { checkReachability } from "./reachability.service.js";
+import { lockLooks, resolveLooks, savedLook, type LookOf } from "./character-look.service.js";
 import { appearanceSchema, VOICE_NAMES, type Appearance } from "../validators/knowledge.validator.js";
 
 /* =====================================================================
@@ -182,6 +183,8 @@ export interface Review {
   problems: Problem[];
   changes: Change[] | null;        // null = the edited case has no valid shape yet, so it cannot be compared
   fingerprint: string | null;      // of exactly this case and these changes; the confirmations are sent with it
+  /** by person key: the look the game will show, with the model of the library that was written or chosen */
+  looks: Record<string, { look: LookOf["look"]; sex_known: boolean }>;
 }
 
 /* Everything about an edited case: the reading errors, the rules of the import, the limits of the database,
@@ -219,7 +222,16 @@ export async function reviewCase(original: Extraction, x: unknown): Promise<Revi
 
   const compared = shape.success ? compareCases(original, shape.data) : { changes: null, fingerprint: null };
   problems.push(...(await savedCases(original, body, compared.changes)));
-  return { ready: !problems.some((p) => p.level === "error"), problems, ...compared };
+  return { ready: !problems.some((p) => p.level === "error"), problems, ...compared, looks: shape.success ? castOf(shape.data) : {} };
+}
+/** how everybody of the file will look in the game: what the register and the sheets say, the rest chosen (character-look.service) */
+function castOf(x: Extraction): Record<string, { look: LookOf["look"]; sex_known: boolean }> {
+  const sheets = new Map(x.characters.map((c) => [c.person, c]));
+  const looks = resolveLooks(x.persons.map((p) => ({
+    key: p.key, age: p.age, relation_to_victim: p.relation_to_victim, voice_name: sheets.get(p.key)?.voice_name ?? null,
+    saved: savedLook({ ...p.appearance, ...sheets.get(p.key)?.appearance }),
+  })));
+  return Object.fromEntries(x.persons.map((p, i) => [p.key, { look: looks[i].look, sex_known: looks[i].sexKnown }]));
 }
 // the errors of the reader are decided from the original, above
 const withoutIssues = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) ? { ...x, issues: [] } : x);
@@ -551,7 +563,9 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
       data: {
         personality_prompt: c.personality, speaking_style: c.speaking_style,
         voice_name: c.voice_name === null ? null : voiceNamed(c.voice_name),
-        ...(c.appearance && Object.keys(c.appearance).length ? { appearance: appearanceSchema.parse(c.appearance) satisfies Appearance } : {}),
+        // what the sheet says wins over the register's description; what it leaves out stays
+        ...(c.appearance && Object.keys(c.appearance).length
+          ? { appearance: { ...x.persons.find((p) => p.key === c.person)?.appearance, ...appearanceSchema.parse(c.appearance) } satisfies Appearance } : {}),
       },
     });
   const facts = await tx.character_knowledge.createMany({
@@ -631,6 +645,7 @@ export async function publishCase(caseId: bigint) {
       throw new HttpError(422, "The case cannot be published yet", "NOT_PUBLISHABLE",
         { problems: problems.map((p) => p.message), details: problems, warnings });
 
+    await lockLooks(tx, caseId);
     // v4.10: the database lets a draft become published only in a transaction that says it passed these checks
     await tx.$executeRaw`SELECT set_config('qadiya.publish_checked', ${String(caseId)}, true)`;
     const done = await tx.cases.updateMany({ where: { case_id: caseId, publish_status: "draft" }, data: { publish_status: "published", updated_at: new Date() } });

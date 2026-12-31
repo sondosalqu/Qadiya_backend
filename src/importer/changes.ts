@@ -38,7 +38,7 @@ type Item = Record<string, any>;
 const MINOR: Record<string, string[]> = {
   case: ["case_number", "title", "case_type", "priority", "incident_location", "official_status", "file_reference"],
   summaries: ["short_description", "summary_text", "initial_brief"],
-  persons: ["name", "aliases", "status_label", "age", "occupation", "relation_to_victim"],
+  persons: ["name", "aliases", "status_label", "age", "occupation", "relation_to_victim", "appearance"],
   connections: ["label"],
   scenes: ["title", "expected_image_file"],
   evidence: ["title", "collected_at", "collected_location", "expected_file"],

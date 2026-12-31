@@ -1,4 +1,5 @@
 import type { Prisma } from "../generated/prisma/client.js";
+import { looksOf, type LookOf } from "./character-look.service.js";
 import { env } from "../config/env.js";
 import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
@@ -56,19 +57,7 @@ async function interviewedIds(s: PlayerScope, personIds: bigint[]): Promise<Set<
   return new Set(rows.map((r) => id(r.person_id)));
 }
 
-async function appearances(personIds: bigint[]): Promise<Map<string, Record<string, unknown>>> {
-  if (personIds.length === 0) return new Map();
-  const rows = await prisma.$queryRaw<{ person_id: bigint; appearance: unknown }[]>`
-    SELECT person_id, to_jsonb(p) -> 'appearance' AS appearance FROM persons p WHERE person_id = ANY(${personIds}::bigint[])`;
-  const out = new Map<string, Record<string, unknown>>();
-  for (const r of rows) {
-    const a = r.appearance;
-    if (a && typeof a === "object" && !Array.isArray(a)) out.set(id(r.person_id), a as Record<string, unknown>);
-  }
-  return out;
-}
-
-function toPlayerPerson(p: PersonRow, interviewed: Set<string>, looks = new Map<string, Record<string, unknown>>()) {
+function toPlayerPerson(p: PersonRow, interviewed: Set<string>, looks: Map<string, LookOf>) {
   return {
     person_id: id(p.person_id),
     code: p.code,
@@ -81,7 +70,7 @@ function toPlayerPerson(p: PersonRow, interviewed: Set<string>, looks = new Map<
     bio: p.bio,
     stated_alibi: p.stated_alibi,
     photo_url: fileUrl(p.photo_url),
-    appearance: looks.get(id(p.person_id)) ?? null,
+    appearance: looks.get(id(p.person_id))?.look ?? null,
     is_interrogable: p.is_interrogable,
     interview_started: interviewed.has(id(p.person_id)),
   };
@@ -209,7 +198,7 @@ export async function listPeople(userId: bigint, caseId: bigint) {
     orderBy: [{ display_order: "asc" }, { person_id: "asc" }],
   });
   const ids = people.map((p) => p.person_id);
-  const [interviewed, looks] = await Promise.all([interviewedIds(s, ids), appearances(ids)]);
+  const [interviewed, looks] = await Promise.all([interviewedIds(s, ids), looksOf(prisma, s.caseId)]);
   return { people: people.map((p) => toPlayerPerson(p, interviewed, looks)) };
 }
 
@@ -248,7 +237,7 @@ export async function getPerson(userId: bigint, caseId: bigint, personId: bigint
       orderBy: [{ display_order: "asc" }, { statement_id: "asc" }],
     }),
     interviewedIds(s, [personId]),
-    appearances([personId]),
+    looksOf(prisma, s.caseId),
   ]);
 
   return {

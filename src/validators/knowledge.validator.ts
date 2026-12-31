@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { BASES } from "../characters/library.js";
+import { appearanceSchema as importedAppearance } from "../importer/schema.js";
 import { GEMINI_VOICES } from "../services/interview-voice.service.js";
 
 const id = (label: string) => z.string().regex(/^[0-9]{1,18}$/, `${label} must be a number`).transform((v) => BigInt(v));
@@ -23,20 +25,10 @@ const factSchema = z.object({
 export const VOICE_NAMES = GEMINI_VOICES.map((v) => v.name);
 const voiceSchema = z.string().refine((v) => VOICE_NAMES.includes(v), { message: "Pick one of the interview voices (GET /api/interviews/voices)" });
 
-// v4.11: the 3D look, exactly the keys of Mayar's CharacterAppearance (Character3D); every key optional,
-// a missing key = the neutral default. Never guessed from the name (no hijab, beard or voice by name).
-const HEX = /^#[0-9a-fA-F]{6}$/;
-const color = z.string().regex(HEX, "A colour is #RRGGBB").transform((v) => v.toUpperCase());
-export const appearanceSchema = z.object({
-  skin_tone: color.optional(),
-  hair_style: z.enum(["short", "long", "bald"]).optional(),
-  hair_color: color.optional(),
-  facial_hair: z.enum(["none", "beard", "mustache"]).optional(),
-  headwear: z.enum(["none", "hijab"]).optional(),
-  headwear_color: color.optional(),
-  glasses: z.boolean().optional(),
-  shirt_color: color.optional(),
-}).strict();
+// the 3D look: one definition for the importer, this page and the game; a model must be one of the library's
+export const appearanceSchema = importedAppearance.extend({
+  base_id: importedAppearance.shape.base_id.refine((v) => v === undefined || BASES.some((b) => b.id === v), { message: "Pick a character of the library" }),
+});
 export type Appearance = z.infer<typeof appearanceSchema>;
 
 // PUT /api/admin/persons/:personId/knowledge — a field left out stays as it is:

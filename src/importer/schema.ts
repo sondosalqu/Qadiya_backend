@@ -78,19 +78,25 @@ export const documentSchema = z.object({
   date_added: z.string().nullable(),
 });
 
-const hexColor = z.string().regex(/^#[0-9a-fA-F]{6}$/);
-
+/* The 3D look of a person: the one definition, for the register, the character sheets, the admin page and the game.
+   Every key is optional; a missing one = what the chosen model has. Nothing is guessed from the name. */
+const hexColor = z.string().regex(/^#[0-9a-fA-F]{6}$/, "A colour is #RRGGBB").transform((v) => v.toUpperCase());
+const shape = z.number().min(-1).max(1).optional();                 // 0 = the model's own face
 export const appearanceSchema = z.object({
+  base_id: z.string().trim().min(1).max(40).optional(),             // the model of the character library; missing = chosen by the server
   sex: z.enum(["male", "female"]).optional(),
   build: z.enum(["slim", "average", "heavy", "muscular"]).optional(),
   skin_tone: hexColor.optional(),
-  hair_style: z.enum(["short", "long", "bald"]).optional(),
+  hair_style: z.enum(["short", "long", "bald", "bob", "bun"]).optional(),
   hair_color: hexColor.optional(),
   facial_hair: z.enum(["none", "beard", "mustache"]).optional(),
   headwear: z.enum(["none", "hijab"]).optional(),
   headwear_color: hexColor.optional(),
   glasses: z.boolean().optional(),
   shirt_color: hexColor.optional(),
+  trousers_color: hexColor.optional(),
+  face_width: shape, jaw_length: shape, nose_size: shape,
+  height: z.number().min(140).max(210).optional(),                  // centimetres
 }).strict();
 
 export const personSchema = z.object({
@@ -280,7 +286,7 @@ export const characterSheetSchema = z.object({
   personality: z.string().nullable(),
   speaking_style: z.string().nullable(),
   voice_name: z.string().nullable(),               // as written; checked against the interview voices by the service
-  appearance: z.record(z.string(), z.union([z.string(), z.boolean()])).nullable(),   // same: checked by the service
+  appearance: z.record(z.string(), z.union([z.string(), z.boolean(), z.number()])).nullable(),   // same: checked by the service
   facts: z.array(characterFactSchema),
   source,
 });

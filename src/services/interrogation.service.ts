@@ -5,6 +5,7 @@ import { requirePlayerProgress, visiblePersons, visibleStatements, type PlayerSc
 import { fileUrl } from "./case-file.service.js";
 import { messagesForUnlocks } from "./notification.service.js";
 import { generateJson } from "./gemini.service.js";
+import { looksOf } from "./character-look.service.js";
 import { voiceForPerson } from "./interview-voice.service.js";
 import {
   MOODS,
@@ -89,11 +90,8 @@ async function moodsFor(messageIds: bigint[]) {
   return out;
 }
 
-async function personAppearance(personId: bigint) {
-  const rows = await prisma.$queryRaw<{ appearance: unknown }[]>`
-    SELECT to_jsonb(p) -> 'appearance' AS appearance FROM persons p WHERE person_id = ${personId}`;
-  const a = rows[0]?.appearance;
-  return a && typeof a === "object" && !Array.isArray(a) ? (a as Record<string, unknown>) : null;
+async function personAppearance(caseId: bigint, personId: bigint) {
+  return (await looksOf(prisma, caseId)).get(personId.toString())?.look ?? null;
 }
 
 async function loadPerson(scope: PlayerScope, personId: bigint) {
@@ -325,7 +323,7 @@ export async function getInterview(userId: bigint, caseId: bigint, personId: big
 
   const [moods, appearance, voice] = await Promise.all([
     moodsFor(messages.filter((m) => m.sender_type === "person").map((m) => m.message_id)),
-    personAppearance(person.person_id),
+    personAppearance(caseId, person.person_id),
     voiceForPerson(person.person_id),
   ]);
 
