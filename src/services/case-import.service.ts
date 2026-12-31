@@ -581,7 +581,7 @@ export async function publishReport(db: Tx, caseId: bigint): Promise<{ problems:
       crime_scenes: { where: { image_url: null }, select: { title: true } },
       // دليل صورة أو فيديو بدون ملف
       evidence_items: { where: { origin_type: "police", media_type: { in: ["image", "video"] }, file_url: null }, select: { code: true, title: true, media_type: true } },
-      case_solutions: { select: { _count: { select: { solution_culprits: true, solution_timeline: true } } } },
+      case_solutions: { select: { _count: { select: { solution_culprits: true, solution_timeline: true, solution_clues: { where: { importance: "critical" } } } } } },
     },
   });
   if (!found) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
@@ -594,6 +594,8 @@ export async function publishReport(db: Tx, caseId: bigint): Promise<{ problems:
   else {
     if (!sol._count.solution_culprits) problems.push({ code: "NO_CULPRIT", message: "the solution has no culprit" });
     if (!sol._count.solution_timeline) problems.push({ code: "NO_SOLUTION_TIMELINE", message: "the solution timeline is empty" });
+    // the final conclusion is scored against it: without one, two findings about nothing would be full evidence
+    if (!sol._count.solution_clues) problems.push({ code: "NO_CRITICAL_CLUE", message: "the solution has no critical evidence, so a conclusion could not be scored" });
   }
 
   // كل نظام كاميرات (CCTV-) فيه فيديو واحد على الأقل، وإلا ما في إشي يشوفه اللاعب.

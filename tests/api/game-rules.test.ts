@@ -291,6 +291,7 @@ describe("a published case's rules do not change", () => {
     await prisma.case_solutions.create({ data: { case_id: c[k].case, solution_narrative: "x" } });
     await prisma.solution_culprits.create({ data: { case_id: c[k].case, person_id: c[k].p } });
     await prisma.solution_timeline.create({ data: { case_id: c[k].case, seq: 1, title: "x", match_clue_id: c[k].clue } });
+    await prisma.solution_clues.create({ data: { case_id: c[k].case, clue_id: c[k].clue, importance: "critical" } });
     await makeCaseReachable(c[k].case);                                    // 3.5: every Part B item reachable
     const before = await rulesOf(k);
     const [made, pub] = await Promise.all([

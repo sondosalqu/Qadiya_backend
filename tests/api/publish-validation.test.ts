@@ -74,6 +74,24 @@ describe("publish-check (read only) and publish", () => {
     expect(after.body).toMatchObject({ ready: true, publish_status: "published" });
   });
 
+  it("a solution that could not score a conclusion is refused: none, no culprit, no timeline, no critical evidence", T, async () => {
+    const o = await readyCase("nosol");
+    const where = { case_id: o.case };
+    const refused = async (code: string) => {
+      expect(codesOf((await check(o)).body.problems)).toContain(code);
+      const p = await publish(o);
+      expect([p.status, codesOf(p.body.details).includes(code), await status(o)]).toEqual([422, true, "draft"]);
+    };
+    await prisma.solution_clues.updateMany({ where, data: { importance: "supporting" } });
+    await refused("NO_CRITICAL_CLUE");
+    await prisma.solution_timeline.deleteMany({ where });
+    await refused("NO_SOLUTION_TIMELINE");
+    await prisma.solution_culprits.deleteMany({ where });
+    await refused("NO_CULPRIT");
+    await prisma.case_solutions.delete({ where });
+    await refused("NO_SOLUTION");
+  });
+
   it("every way to be out of reach is refused by publish-check and by publish, with the same details; the case stays a draft", T, async () => {
     const o = await readyCase("bad");
     const c = o.case;
