@@ -13,11 +13,13 @@ import { videoRouter } from "./video.routes.js";
 import { fileRouter } from "./file.routes.js";
 import { adminAnalysisRouter } from "./admin-analysis.routes.js";
 import { caseInterviewRouter, interviewRouter } from "./interview.routes.js";
+import { conclusionRouter } from "./conclusion.routes.js";
 
 export const apiRouter = Router();
 
 apiRouter.use("/auth", authRouter);
 apiRouter.use("/cases/:caseId/interviews", caseInterviewRouter);
+apiRouter.use("/cases/:caseId/conclusion", conclusionRouter);
 apiRouter.use("/cases", casesRouter);
 apiRouter.use("/admin/cases", adminCasesRouter);
 apiRouter.use("/admin/persons", adminPersonsRouter);

@@ -28,6 +28,8 @@ const EnvSchema = z.object({
   GEMINI_MODEL: z.string().default("gemini-3.5-flash-lite"),
   GEMINI_TTS_MODEL: z.string().default("gemini-3.1-flash-tts-preview"),
   GEMINI_TTS_DEFAULT_VOICE: z.string().default("Schedar"),
+  // the narrator of the final scene; the people keep their interview voices
+  GEMINI_NARRATOR_VOICE: z.string().default("Charon"),
 }).superRefine((e, ctx) => {
   const s = e.FILE_URL_SECRET;
   const bad = (message: string) => ctx.addIssue({ code: "custom", path: ["FILE_URL_SECRET"], message });
