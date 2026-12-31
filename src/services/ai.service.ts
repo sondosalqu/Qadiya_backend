@@ -148,3 +148,52 @@ export async function enhanceImage(image: Buffer, ops: EnhanceOps) {
     height: Number(headers.get("X-Image-Height")),
   };
 }
+
+export type LabChange = { x: number; y: number; w: number; h: number; kind: "appeared" | "disappeared" | "changed" };
+
+export type CompareResult = {
+  mode: "match" | "change";
+  similarity: number;
+  verdict: string;
+  scores: Record<string, number | null>;
+  embedding_model: string | null;
+  similarities: string[];
+  differences: string[];
+  changes: LabChange[];
+  overlay_png: string | null;
+};
+
+export async function compareImages(a: Buffer, b: Buffer, mode: "match" | "change"): Promise<CompareResult> {
+  const form = new FormData();
+  form.append("image_a", new Blob([new Uint8Array(a)]), "a.png");
+  form.append("image_b", new Blob([new Uint8Array(b)]), "b.png");
+  form.append("mode", mode);
+
+  let res: Response;
+  try {
+    res = await fetch(`${env.AI_SERVICE_URL}/api/lab/compare`, {
+      method: "POST",
+      body: form,
+      signal: AbortSignal.timeout(120000),
+    });
+  } catch {
+    throw new HttpError(503, "Image service is not available", "AI_SERVICE_DOWN");
+  }
+
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    const detail = typeof body?.detail === "string" ? body.detail : `status ${res.status}`;
+    if (res.status === 400) throw new HttpError(422, detail, "IMAGE_PROCESSING_FAILED");
+    throw new HttpError(502, `Image service error: ${detail}`, "AI_SERVICE_ERROR");
+  }
+
+  const r = (await res.json()) as CompareResult;
+  return {
+    ...r,
+    similarity: Math.min(1, Math.max(0, Number(r.similarity) || 0)),
+    similarities: Array.isArray(r.similarities) ? r.similarities : [],
+    differences: Array.isArray(r.differences) ? r.differences : [],
+    changes: Array.isArray(r.changes) ? r.changes : [],
+    overlay_png: r.overlay_png ?? null,
+  };
+}

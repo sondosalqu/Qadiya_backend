@@ -78,6 +78,21 @@ export const documentSchema = z.object({
   date_added: z.string().nullable(),
 });
 
+const hexColor = z.string().regex(/^#[0-9a-fA-F]{6}$/);
+
+export const appearanceSchema = z.object({
+  sex: z.enum(["male", "female"]).optional(),
+  build: z.enum(["slim", "average", "heavy", "muscular"]).optional(),
+  skin_tone: hexColor.optional(),
+  hair_style: z.enum(["short", "long", "bald"]).optional(),
+  hair_color: hexColor.optional(),
+  facial_hair: z.enum(["none", "beard", "mustache"]).optional(),
+  headwear: z.enum(["none", "hijab"]).optional(),
+  headwear_color: hexColor.optional(),
+  glasses: z.boolean().optional(),
+  shirt_color: hexColor.optional(),
+}).strict();
+
 export const personSchema = z.object({
   key: personKey,                                  // from the file ("Ref." column) or generated in order of appearance
   name: z.string().trim().min(2, "A person's name needs at least 2 characters"),
@@ -92,6 +107,7 @@ export const personSchema = z.object({
   // Can the player interview / confront this person? null = the default rule (interrogableOf),
   // true / false = the admin's own choice in the review. Missing (an older request) = null.
   interrogable: z.boolean().nullable().default(null),
+  appearance: appearanceSchema.nullable().default(null),
   hidden, source, confidence,
 });
 

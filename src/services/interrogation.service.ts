@@ -335,6 +335,7 @@ export async function getInterview(userId: bigint, caseId: bigint, personId: big
       full_name: person.full_name,
       photo_url: fileUrl(person.photo_url),
       status_label: person.status_label,
+      age: person.age,
       appearance,
       voice_name: voice.voice,
       voice_gender: voice.gender,
