@@ -145,6 +145,11 @@ Development without the key: allowed, with a warning; signed links are OFF and o
   comparison saved as a finding is evidence (`tests/api/conclusion.test.ts`).
 - [ ] **No admin page writes `comparison_rules` yet.** A clue that only the Lab can give needs its pair of regions written in
   the database; the publish check already reads them.
+- [ ] **Lab before/after, for Mayar to decide:** a player who compares two whole frames sees the change but gets no clue when
+  the region is small: `hits()` in `lab.service.ts` wants the player's box to overlap the region by `min_overlap` (0.30).
+  Until then, draw the region of B large, or lower "Match needed" before publishing.
+- [ ] **Text of `digital` evidence cannot be read:** OCR accepts `image` and `document` only, and the importer saves logs as `digital`,
+  even when the file is a picture (`NOT_READABLE`).
 - [ ] **People whose sex the case does not say get a neutral automatic choice (a man).** The import review and the Characters
   page name them and ask. A case published before this cannot change any more, so its people stay as they are.
 - [ ] **The voice is not finished until a real line was heard.** It needs `GEMINI_API_KEY` in `.env`; the tests replace Google's answer.
