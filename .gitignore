@@ -7,3 +7,4 @@ src/generated/
 # temporary files
 cache/
 *.extraction.json
+interview-benchmark-results/
