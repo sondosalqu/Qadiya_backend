@@ -15,6 +15,23 @@ export type JsonSchema = {
   enum?: string[];
 };
 
+const RETRY_STATUS = new Set([500, 503]);
+const RETRY_DELAYS_MS = [800, 2000];
+
+async function postGemini(url: string, body: unknown): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY! },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!RETRY_STATUS.has(res.status) || attempt >= RETRY_DELAYS_MS.length) return res;
+    console.warn(`[gemini] ${res.status} from Google, retrying (${attempt + 1}/${RETRY_DELAYS_MS.length})`);
+    await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
+  }
+}
+
 export function geminiEnabled(): boolean {
   return Boolean(env.GEMINI_API_KEY);
 }
@@ -51,12 +68,7 @@ export async function generateJson<T>(opts: {
 
   let res: Response;
   try {
-    res = await fetch(`${API_BASE}/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
+    res = await postGemini(`${API_BASE}/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent`, body);
   } catch (err) {
     const timeout = (err as Error)?.name === "TimeoutError";
     throw new HttpError(
@@ -73,6 +85,9 @@ export async function generateJson<T>(opts: {
       throw new HttpError(429, "Too many questions right now. Wait a minute and try again.", "AI_RATE_LIMITED");
     }
     console.error("[gemini] error", res.status, data.error?.status, data.error?.message);
+    if (RETRY_STATUS.has(res.status)) {
+      throw new HttpError(503, "The witness needs a moment. Ask again in a few seconds.", "AI_BUSY");
+    }
     throw new HttpError(502, "The AI service returned an error", "AI_ERROR");
   }
 
@@ -119,28 +134,36 @@ export async function generateSpeech(opts: { text: string; voiceName: string; st
     throw new HttpError(503, "Voice is not set up on the server yet", "AI_NOT_CONFIGURED");
   }
 
-  const prompt = opts.style ? `${opts.style}: ${opts.text}` : opts.text;
-  const body = {
-    contents: [{ role: "user", parts: [{ text: prompt }] }],
-    generationConfig: {
-      responseModalities: ["AUDIO"],
-      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: opts.voiceName } } },
-    },
+  const legacy = /preview/.test(env.GEMINI_TTS_MODEL);
+  const style = opts.style?.replace(/^say this\s+/i, "").trim();
+  const part = (withStyle: boolean) =>
+    legacy
+      ? { text: withStyle && opts.style ? `${opts.style}: ${opts.text}` : opts.text }
+      : withStyle && style
+        ? { text: opts.text, speech_metadata: { style } }
+        : { text: opts.text };
+  const call = async (withStyle: boolean) => {
+    const body = {
+      contents: [{ role: "user", parts: [part(withStyle)] }],
+      generationConfig: {
+        responseModalities: ["AUDIO"],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: opts.voiceName } } },
+      },
+    };
+    try {
+      return await postGemini(`${API_BASE}/${encodeURIComponent(env.GEMINI_TTS_MODEL)}:generateContent`, body);
+    } catch {
+      throw new HttpError(504, "Voice took too long", "AI_UNAVAILABLE");
+    }
   };
 
-  let res: Response;
-  try {
-    res = await fetch(`${API_BASE}/${encodeURIComponent(env.GEMINI_TTS_MODEL)}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-  } catch {
-    throw new HttpError(504, "Voice took too long", "AI_UNAVAILABLE");
+  let res = await call(true);
+  let data = (await res.json().catch(() => ({}))) as GeminiAudioResponse;
+  if (res.status === 400 && !legacy && style) {
+    console.error("[gemini-tts] style was refused, retrying without it:", data.error?.message);
+    res = await call(false);
+    data = (await res.json().catch(() => ({}))) as GeminiAudioResponse;
   }
-
-  const data = (await res.json().catch(() => ({}))) as GeminiAudioResponse;
   if (!res.ok) {
     if (res.status === 429) throw new HttpError(429, "Voice limit reached for now", "AI_RATE_LIMITED");
     console.error("[gemini-tts] error", res.status, data.error?.status, data.error?.message);
@@ -150,6 +173,8 @@ export async function generateSpeech(opts: { text: string; voiceName: string; st
   const audio = data.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data)?.inlineData;
   if (!audio?.data) throw new HttpError(502, "The voice service returned no audio", "AI_BAD_RESPONSE");
 
+  const bytes = Buffer.from(audio.data, "base64");
+  if (/wav/i.test(audio.mimeType ?? "") || bytes.subarray(0, 4).toString("ascii") === "RIFF") return bytes;
   const rate = Number(/rate=(\d+)/.exec(audio.mimeType ?? "")?.[1]) || TTS_SAMPLE_RATE;
-  return pcmToWav(Buffer.from(audio.data, "base64"), rate);
+  return pcmToWav(bytes, rate);
 }
