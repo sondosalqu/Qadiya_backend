@@ -158,14 +158,36 @@ describe("who can be interviewed", () => {
 });
 
 describe("points (the ledger)", () => {
-  it("starting an interview costs 5 once; starting again is free", T, async () => {
+  it("opening the room takes no points, however often; it is not an interview and not paid yet", T, async () => {
     const before = await points("a");
     const first = await request(app).post(`${base("s")}/start`).set(auth("a"));
     expect(first.status, JSON.stringify(first.body)).toBe(200);
-    expect(first.body).toMatchObject({ already_started: false, points_remaining: before - 5 });
+    expect(first.body).toMatchObject({ already_started: false, points_remaining: before });
     const again = await request(app).post(`${base("s")}/start`).set(auth("a"));
-    expect(again.body).toMatchObject({ already_started: true, points_remaining: before - 5 });
-    expect(await points("a")).toBe(before - 5);
+    expect(again.body).toMatchObject({ already_started: true, points_remaining: before });
+    expect(await points("a")).toBe(before);
+    expect((await request(app).get(base("s")).set(auth("a"))).body).toMatchObject({ started: true, paid: false });
+  });
+
+  it("the AI fails on the first question: nothing is charged or saved; the same when the points do not reach", T, async () => {
+    const before = await points("a");
+    ai.generateJson.mockRejectedValueOnce(new HttpError(503, "The AI service is not available", "AI_UNAVAILABLE"));
+    const down = await request(app).post(`${base("s")}/messages`).set(auth("a")).send({ text: "Where were you?" });
+    expect(down.status).toBe(503);
+    expect(await points("a")).toBe(before);
+    expect(await spends("a")).toBe(0);
+    expect(await prisma.interview_messages.count({ where: { interview_sessions: { progress_id: need("prog_a") } } })).toBe(0);
+
+    await prisma.case_progress.update({ where: { progress_id: need("prog_a") }, data: { points_remaining: 4 } });
+    try {
+      ai.generateJson.mockClear();
+      const poor = await request(app).post(`${base("s")}/messages`).set(auth("a")).send({ text: "Where were you?" });
+      expect([poor.status, poor.body.error.code]).toEqual([402, "NOT_ENOUGH_POINTS"]);
+      expect((await request(app).post(`${base("w")}/start`).set(auth("a"))).status).toBe(402);    // no room for who cannot pay its first answer
+      expect(ai.generateJson).not.toHaveBeenCalled();
+    } finally {
+      await prisma.case_progress.update({ where: { progress_id: need("prog_a") }, data: { points_remaining: before } });
+    }
   });
 });
 
@@ -173,15 +195,23 @@ describe("asking (Gemini mocked)", () => {
   it("the prompt never holds a 'never' fact, an on_confront fact before it is revealed, or a hidden statement; the answer is saved", T, async () => {
     ai.generateJson.mockClear();
     ai.generateJson.mockResolvedValueOnce(reply("I was at the bar."));
+    const before = await points("a");
     const r = await request(app).post(`${base("s")}/messages`).set(auth("a")).send({ text: "Where were you?" });
     expect(r.status, JSON.stringify(r.body)).toBe(200);
-    expect(r.body).toMatchObject({ reply: "I was at the bar.", mood: "nervous", notifications: [] });
+    expect(r.body).toMatchObject({ reply: "I was at the bar.", mood: "nervous", notifications: [], points_remaining: before - 5 });   // the first answer pays the interview
+    expect(await points("a")).toBe(before - 5);
     const sent = sentToAi();
     expect(sent).not.toContain(SECRET);
     expect(sent).not.toContain("I hid the knife");
     expect(sent).not.toContain("I never touched any knife");
     expect(sent).not.toContain(HIDDEN_TEXT);
     expect(await prisma.interview_messages.count({ where: { interview_sessions: { progress_id: need("prog_a") } } })).toBe(2);
+
+    // the next questions are free
+    ai.generateJson.mockResolvedValueOnce(reply("Until midnight."));
+    const next = await request(app).post(`${base("s")}/messages`).set(auth("a")).send({ text: "Until when?" });
+    expect(next.body.points_remaining).toBe(before - 5);
+    expect((await request(app).get(base("s")).set(auth("a"))).body.paid).toBe(true);
   });
 });
 

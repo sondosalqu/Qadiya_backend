@@ -153,8 +153,13 @@ async function alreadyPaid(progressId: bigint, key: string) {
   return !!row;
 }
 
-async function requirePoints(progressId: bigint, cost: number, key: string) {
-  if (cost <= 0 || (await alreadyPaid(progressId, key))) return;
+const startKey = (personId: bigint) => `start_interview:${personId}`;
+
+/** the whole price of this answer: what is still unpaid of it must be there before the AI is asked */
+async function requirePoints(progressId: bigint, items: { cost: number; key: string }[]) {
+  const unpaid = await Promise.all(items.map(async (i) => (i.cost > 0 && !(await alreadyPaid(progressId, i.key)) ? i.cost : 0)));
+  const cost = unpaid.reduce((a, b) => a + b, 0);
+  if (cost <= 0) return;
   const p = await prisma.case_progress.findUnique({
     where: { progress_id: progressId },
     select: { points_remaining: true },
@@ -162,6 +167,26 @@ async function requirePoints(progressId: bigint, cost: number, key: string) {
   if (!p || p.points_remaining < cost) {
     throw new HttpError(402, "You don't have enough points", "NOT_ENOUGH_POINTS");
   }
+}
+
+/** The interview is charged once, in the transaction that saves its first answer: no answer, no points.
+    The key is the one sessions were charged with before, so a room paid for already stays paid. */
+async function chargeInterview(tx: Db, progressId: bigint, person: { person_id: bigint; full_name: string }) {
+  await spend(tx, progressId, "start_interview", startKey(person.person_id), `Interview with ${person.full_name}`);
+}
+
+/** people whose interview is already paid for (their questions are free from now on) */
+async function paidPeople(progressId: bigint, personIds: bigint[]) {
+  const rows = await prisma.progress_activity.findMany({
+    where: { progress_id: progressId, idempotency_key: { in: personIds.map(startKey) } },
+    select: { idempotency_key: true },
+  });
+  return new Set(rows.map((r) => r.idempotency_key));
+}
+
+async function pointsNow(db: Db, progressId: bigint) {
+  const p = await db.case_progress.findUniqueOrThrow({ where: { progress_id: progressId }, select: { points_remaining: true } });
+  return p.points_remaining;
 }
 
 function messageDto(
@@ -271,6 +296,7 @@ export async function listInterviews(userId: bigint, caseId: bigint) {
     }),
   ]);
 
+  const paid = await paidPeople(scope.progressId, people.map((p) => p.person_id));
   return {
     cost_start_interview: caseRow?.cost_start_interview ?? 0,
     cost_confront: caseRow?.cost_confront ?? 0,
@@ -283,6 +309,7 @@ export async function listInterviews(userId: bigint, caseId: bigint) {
         photo_url: fileUrl(p.photo_url),
         status_label: p.status_label,
         started: !!s,
+        paid: paid.has(startKey(p.person_id)),
         message_count: s?._count.interview_messages ?? 0,
         last_message_at: s?.last_message_at?.toISOString() ?? null,
       };
@@ -321,6 +348,7 @@ export async function getInterview(userId: bigint, caseId: bigint, personId: big
     }),
   ]);
 
+  const paid = await paidPeople(scope.progressId, [person.person_id]);
   const [moods, appearance, voice] = await Promise.all([
     moodsFor(messages.filter((m) => m.sender_type === "person").map((m) => m.message_id)),
     personAppearance(caseId, person.person_id),
@@ -339,6 +367,7 @@ export async function getInterview(userId: bigint, caseId: bigint, personId: big
       voice_gender: voice.gender,
     },
     started: !!session,
+    paid: paid.size > 0,
     messages: messages.map((m) => messageDto(m, moods.get(m.message_id.toString()) ?? null)),
     revealed: revealed.map((r) => ({ knowledge_id: r.knowledge_id.toString(), fact_text: r.character_knowledge.fact_text })),
     evidence: findings.map((f) => {
@@ -356,19 +385,17 @@ export async function getInterview(userId: bigint, caseId: bigint, personId: big
 export async function startInterview(userId: bigint, caseId: bigint, personId: bigint) {
   const scope = await requirePlayerProgress(userId, caseId);
   const person = await loadPerson(scope, personId);
+  const price = await prisma.cases.findUnique({ where: { case_id: caseId }, select: { cost_start_interview: true } });
+  // opening the room takes nothing, but it is not opened for a player who could not pay for the first answer
+  if (!(await loadSession(scope.progressId, person.person_id))) {
+    await requirePoints(scope.progressId, [{ cost: price?.cost_start_interview ?? 0, key: startKey(person.person_id) }]);
+  }
 
   return prisma.$transaction(async (tx) => {
     const existing = await tx.interview_sessions.findUnique({
       where: { progress_id_person_id: { progress_id: scope.progressId, person_id: person.person_id } },
       select: { session_id: true },
     });
-    const pointsRemaining = await spend(
-      tx,
-      scope.progressId,
-      "start_interview",
-      `start_interview:${person.person_id}`,
-      `Interview with ${person.full_name}`,
-    );
     const session =
       existing ??
       (await tx.interview_sessions.upsert({
@@ -380,7 +407,7 @@ export async function startInterview(userId: bigint, caseId: bigint, personId: b
     return {
       session_id: session.session_id.toString(),
       already_started: !!existing,
-      points_remaining: pointsRemaining,
+      points_remaining: await pointsNow(tx, scope.progressId),
     };
   });
 }
@@ -393,6 +420,8 @@ export async function ask(userId: bigint, caseId: bigint, personId: bigint, text
   const scope = await requirePlayerProgress(userId, caseId);
   const person = await loadPerson(scope, personId);
   const session = await requireSession(scope.progressId, person.person_id);
+  const price = await prisma.cases.findUnique({ where: { case_id: caseId }, select: { cost_start_interview: true } });
+  await requirePoints(scope.progressId, [{ cost: price?.cost_start_interview ?? 0, key: startKey(person.person_id) }]);
 
   return withSessionTurn(session.session_id, async () => {
     const ctx = await promptContext(scope, person, session.session_id);
@@ -413,6 +442,7 @@ export async function ask(userId: bigint, caseId: bigint, personId: bigint, text
 
     const saved = await prisma.$transaction(async (tx) => {
       await lockSessionTurn(tx, session.session_id, session.last_message_at);
+      await chargeInterview(tx, scope.progressId, person);
       const question = await tx.interview_messages.create({
         data: { session_id: session.session_id, sender_type: "investigator", message_text: text },
       });
@@ -434,7 +464,7 @@ export async function ask(userId: bigint, caseId: bigint, personId: bigint, text
         where: { session_id: session.session_id },
         data: { last_message_at: reply.created_at },
       });
-      return { question, reply };
+      return { question, reply, pointsRemaining: await pointsNow(tx, scope.progressId) };
     });
 
     return {
@@ -444,6 +474,7 @@ export async function ask(userId: bigint, caseId: bigint, personId: bigint, text
       revealed: ctx.facts
         .filter((f) => newlyRevealed.includes(f.knowledge_id))
         .map((f) => ({ knowledge_id: f.knowledge_id.toString(), fact_text: f.fact_text })),
+      points_remaining: saved.pointsRemaining,
       notifications: [] as string[],
     };
   });
@@ -466,9 +497,12 @@ export async function confront(userId: bigint, caseId: bigint, personId: bigint,
   if (!finding) throw new HttpError(404, "Evidence not found", "FINDING_NOT_FOUND");
   const evidence = finding.evidence_items_findings_evidence_id_progress_idToevidence_items;
 
-  const caseRow = await prisma.cases.findUnique({ where: { case_id: caseId }, select: { cost_confront: true } });
+  const caseRow = await prisma.cases.findUnique({ where: { case_id: caseId }, select: { cost_start_interview: true, cost_confront: true } });
   const payKey = `confront:${person.person_id}:${finding.evidence_id}`;
-  await requirePoints(scope.progressId, caseRow?.cost_confront ?? 0, payKey);
+  await requirePoints(scope.progressId, [
+    { cost: caseRow?.cost_start_interview ?? 0, key: startKey(person.person_id) },
+    { cost: caseRow?.cost_confront ?? 0, key: payKey },
+  ]);
 
   return withSessionTurn(session.session_id, async () => {
     const ctx = await promptContext(scope, person, session.session_id);
@@ -516,7 +550,8 @@ export async function confront(userId: bigint, caseId: bigint, personId: bigint,
 
     const saved = await prisma.$transaction(async (tx) => {
       await lockSessionTurn(tx, session.session_id, session.last_message_at);
-      const pointsRemaining = await spend(
+      await chargeInterview(tx, scope.progressId, person);
+      await spend(
         tx,
         scope.progressId,
         "confront",
@@ -561,7 +596,7 @@ export async function confront(userId: bigint, caseId: bigint, personId: bigint,
         where: { session_id: session.session_id },
         data: { last_message_at: reply.created_at },
       });
-      return { question, reply, fired, pointsRemaining };
+      return { question, reply, fired, pointsRemaining: await pointsNow(tx, scope.progressId) };
     });
 
     const revealedNow = ctx.facts.filter((f) => toReveal.includes(f.knowledge_id));

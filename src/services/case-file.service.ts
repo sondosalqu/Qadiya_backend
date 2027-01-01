@@ -51,7 +51,8 @@ type PersonRow = Prisma.personsGetPayload<{ select: typeof personSelect }>;
 async function interviewedIds(s: PlayerScope, personIds: bigint[]): Promise<Set<string>> {
   if (personIds.length === 0) return new Set();
   const rows = await prisma.interview_sessions.findMany({
-    where: { progress_id: s.progressId, person_id: { in: personIds } },
+    // a room that was opened but where nobody answered yet is not an interview (and was not charged)
+    where: { progress_id: s.progressId, person_id: { in: personIds }, last_message_at: { not: null } },
     select: { person_id: true },
   });
   return new Set(rows.map((r) => id(r.person_id)));
