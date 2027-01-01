@@ -1,3 +1,4 @@
+import { activeAccount } from "../services/account.service.js";
 import type { Request, Response } from "express";
 import { fileParamsSchema, fileQuerySchema } from "../validators/file.validator.js";
 import { verifyFileSignature } from "../services/file-access.service.js";
@@ -12,6 +13,7 @@ export async function getProtectedFile(req: Request, res: Response) {
   if (!q.success || !verifyFileSignature(evidenceId, q.data.u, q.data.e, q.data.v, q.data.s)) {
     throw new HttpError(403, "This file link is invalid or has expired", "FILE_LINK_INVALID");
   }
+  if (!(await activeAccount(BigInt(q.data.u)))) throw new HttpError(403, "This file link is invalid or has expired", "FILE_LINK_INVALID");
 
   // الصلاحية من جديد: لو الجهاز انقفل أو الملف لسا مخفي، 404
   const { file } = await loadDeviceFileForPlayer(BigInt(q.data.u), BigInt(evidenceId));
