@@ -1,3 +1,5 @@
+import sharp from "sharp";
+import { removeStoredFile, saveFile } from "../../src/services/storage.service.js";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -24,7 +26,7 @@ const PREFIX = `TEST-FIN-${RUN}`;
 const START = new Date(Date.now() - 60 * 60_000);
 const T = { timeout: 120_000 };
 const FILES = { hall: "cases/QD-007_The_Wedding_Hall.docx", press: "fixtures/QD-002_The_Olive_Press.docx", bakery: "template/QADIYA_Case_Example.docx" };
-type CaseKey = keyof typeof FILES | "empty";
+type CaseKey = keyof typeof FILES | "empty" | "lab";
 
 const users: Record<string, { id: bigint; token: string }> = {};
 const cases = {} as Record<CaseKey, bigint>;
@@ -264,6 +266,44 @@ describe.concurrent("other accusations", () => {
     expect((await submit("half", "hall")).body).toMatchObject({ outcome: "partial", reasons: ["missing_culprit"], scores: { people: 50 } });
   });
 
+  it("a clue only the Forensic Lab gives: saved from the comparison it is evidence, left out it is missed", T, async () => {
+    const c = (await prisma.cases.create({ data: { case_number: `${PREFIX}-lab`, title: "The Glove", case_type: "theft", created_by: users.admin.id, publish_status: "draft" }, select: { case_id: true } })).case_id;
+    cases.lab = c;
+    const thief = (await prisma.persons.create({ data: { case_id: c, full_name: "Nader Odeh", person_role: "suspect" }, select: { person_id: true } })).person_id;
+    const image = (code: string, title: string) => prisma.evidence_items.create({ data: { case_id: c, origin_type: "police", media_type: "image", code, title, file_url: `/media/${code}.jpg` }, select: { evidence_id: true } });
+    const [a, b] = [(await image("E-01", "Glove")).evidence_id, (await image("E-02", "Camera frame")).evidence_id];
+    const region = (evidence_id: bigint, clue_id?: bigint) => prisma.image_regions.create({ data: { case_id: c, evidence_id, region_type: "object", x: 0.1, y: 0.1, w: 0.2, h: 0.2, ...(clue_id ? { clue_id } : {}) }, select: { region_id: true } });
+    const clue = async (code: string, title: string) => (await prisma.clues.create({ data: { case_id: c, code, title }, select: { clue_id: true } })).clue_id;
+    const [torn, match] = [await clue("CL-TORN", "The glove is torn"), await clue("CL-MATCH", "The same glove is on the camera")];
+    await region(a, torn);
+    const rule = await prisma.comparison_rules.create({ data: { case_id: c, region_a_id: (await region(a)).region_id, region_b_id: (await region(b)).region_id, result_clue_id: match } });
+    await prisma.case_solutions.create({ data: { case_id: c, solution_narrative: "Nader Odeh wore the glove.", solution_culprits: { create: { person_id: thief } }, solution_clues: { create: [{ clue_id: torn, importance: "critical" }, { clue_id: match, importance: "critical" }] } } as never });
+    await publishFixtures(c);
+
+    const crop = await saveFile(await sharp({ create: { width: 40, height: 40, channels: 3, background: "#884422" } }).png().toBuffer(), "crops", "png");
+    const stored = [crop];
+    for (const [who, withLab] of [["lab1", true], ["lab2", false]] as const) {
+      await addUser(who);
+      await request(app).post(`/api/cases/${c}/open`).set(auth(who));
+      const box = { a_x: 0.1, a_y: 0.1, a_w: 0.2, a_h: 0.2, b_x: 0.1, b_y: 0.1, b_w: 0.2, b_h: 0.2 };
+      const k = await prisma.lab_comparisons.create({ data: { progress_id: (await progressOf(who, "lab")).progress_id, a_evidence_id: a, b_evidence_id: b, ...box, a_crop_url: crop, b_crop_url: crop, similarity_score: 0.9, similarities: [], differences: [], matched_rule_id: rule.rule_id } as never });
+      const saved = await request(app).post(`/api/cases/${c}/lab/comparisons/${k.comparison_id}/finding`).set(auth(who));
+      expect(saved.status, JSON.stringify(saved.body)).toBeLessThan(300);
+      const file = await prisma.findings.findUniqueOrThrow({ where: { evidence_id: BigInt(saved.body.finding_id) }, select: { crop_url: true } });
+      if (file.crop_url) stored.push(file.crop_url);
+      const r = await put(who, "lab", { accused_ids: [String(thief)], finding_ids: [await finding(who, "lab", torn), withLab ? saved.body.finding_id : await finding(who, "lab", null, "Something else")] });
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      const end = (await submit(who, "lab")).body;
+      if (withLab) expect([end.outcome, end.scores.evidence, end.evidence.missed]).toEqual(["success", 100, []]);
+      else {
+        expect(end.scores.evidence).toBeLessThan(100);
+        expect(end.evidence.missed).toEqual([{ title: "The same glove is on the camera", importance: "critical" }]);
+        expect(end.evidence.not_collectable).toEqual([]);              // the player could have made the comparison
+      }
+    }
+    for (const f of stored) await removeStoredFile(f).catch(() => undefined);
+  });
+
   it("the same clue twice counts once, a red herring costs 20", T, async () => {
     await addUser("dup");
     const d = await perfectDraft("dup", "press");
@@ -314,6 +354,12 @@ describe.concurrent("other accusations", () => {
 });
 
 describe.concurrent("the draft", () => {
+  it("the page may draw the case's pictures on its big screen: /media and /uploads answer with CORS", T, async () => {
+    const origin = env.CORS_ORIGINS.split(",")[0].trim();
+    for (const dir of ["media", "uploads"]) expect((await request(app).get(`/${dir}/none.jpg`).set("Origin", origin)).headers["access-control-allow-origin"], dir).toBe(origin);
+    expect((await request(app).get("/media/none.jpg").set("Origin", "https://elsewhere.example")).headers["access-control-allow-origin"]).toBeUndefined();
+  });
+
   it("saves and restores every part, field by field, and keeps the order of the events", T, async () => {
     await addUser("save");
     const d = await perfectDraft("save", "bakery");

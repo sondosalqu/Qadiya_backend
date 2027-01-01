@@ -141,10 +141,12 @@ Development without the key: allowed, with a warning; signed links are OFF and o
 
 ## Final conclusion (FINAL RECKONING)
 
-- [ ] **When Mayar's Forensic Lab is merged, count its evidence in the score.** `reachability.service.ts` must put the
-  clues of a possible comparison in `findableNow` / `reachable.now`. The score reads them from there
-  (`services/finale/solution.ts`), so a clue only the Lab gives moves from "not collectable" to "missed" with no other
-  change. Add an API test: such a clue not collected by the player lowers the evidence score.
+- [x] The Forensic Lab counts in the score: a clue only a comparison gives is "missed" when it was not collected, and a
+  comparison saved as a finding is evidence (`tests/api/conclusion.test.ts`).
+- [ ] **No admin page writes `comparison_rules` yet.** A clue that only the Lab can give needs its pair of regions written in
+  the database; the publish check already reads them.
+- [ ] **People whose sex the case does not say get a neutral automatic choice (a man).** The import review and the Characters
+  page name them and ask. A case published before this cannot change any more, so its people stay as they are.
 - [ ] **The voice is not finished until a real line was heard.** It needs `GEMINI_API_KEY` in `.env`; the tests replace Google's answer.
 - **QD-001 on the test branch has no solution** (`CASE_HAS_NO_SOLUTION`): it was saved as published on 2026-10-23, before
   the import API (2026-11-05) and the publish checks (2026-12-04, v4.9 and v4.10). A new case cannot get there.

@@ -3,7 +3,8 @@ import { prisma } from "../../lib/prisma.js";
 import { HttpError } from "../../utils/HttpError.js";
 import { fileUrl } from "../case-file.service.js";
 import { looksOf } from "../character-look.service.js";
-import { requirePlayerProgress, visiblePersons, visibleStatements, type PlayerScope } from "../player-access.service.js";
+import { notInsideADevice } from "../evidence.service.js";
+import { requirePlayerProgress, visibleEvidence, visiblePersons, visibleStatements, type PlayerScope } from "../player-access.service.js";
 import type { ConfrontInput, SaveDraftInput } from "../../validators/conclusion.validator.js";
 import {
   accusationLine, claimLine, claimsOf, DRAFT_SCENES, eventLine, excerpt, gatheringLines, replyTo, sealLines, spoken, truthLines, verdictLines,
@@ -114,9 +115,12 @@ const castWhere = (s: PlayerScope): Prisma.personsWhereInput =>
 
 const findingItem = "evidence_items_findings_evidence_id_progress_idToevidence_items" as const;
 const findingSelect = {
-  evidence_id: true, display_code: true, crop_url: true,
+  evidence_id: true, display_code: true, crop_url: true, crime_scenes: { select: { title: true } },
   [findingItem]: { select: { title: true, file_url: true, thumbnail_url: true } },
 } as const satisfies Prisma.findingsSelect;
+/** what the hall calls a finding: a part of a scene is saved without a name of its own, so it is called by the place; never by the clue behind it */
+const findingTitle = (f: { crime_scenes: { title: string } | null; [findingItem]: { title: string } }) =>
+  f.crime_scenes && f[findingItem].title === "Scene selection" ? `Found in: ${f.crime_scenes.title}` : f[findingItem].title;
 const fromNode = "board_nodes_board_connections_from_node_idToboard_nodes" as const;
 const toNode = "board_nodes_board_connections_to_node_idToboard_nodes" as const;
 
@@ -203,7 +207,7 @@ export async function getStage(userId: bigint, caseId: bigint) {
     can_be_concluded: ready,
     case: kase,
     cast: people,
-    findings: findings.map((f) => ({ finding_id: id(f.evidence_id), display_code: f.display_code, title: f[findingItem].title, image_url: fileUrl(f.crop_url ?? f[findingItem].thumbnail_url ?? f[findingItem].file_url) })),
+    findings: findings.map((f) => ({ finding_id: id(f.evidence_id), display_code: f.display_code, title: findingTitle(f), image_url: fileUrl(f.crop_url ?? f[findingItem].thumbnail_url ?? f[findingItem].file_url) })),
     events: events.map((e) => ({
       event_id: id(e.event_id), title: e.title, event_time: e.event_time.toISOString(), event_time_end: e.event_time_end?.toISOString() ?? null, time_precision: e.time_precision,
       person_id: e.linked_person_id !== null && cast.has(id(e.linked_person_id)) ? id(e.linked_person_id) : null,
@@ -300,7 +304,7 @@ export async function confrontAccused(userId: bigint, caseId: bigint, input: Con
       const { text, emotion } = replyTo(personId, d.confrontations.filter((c) => c.person_id === personId).length + 1);
       entry = {
         n: d.confrontations.length + 1, person_id: personId, claim_key: claim.key, claim_text: claim.text,
-        finding_id: id(input.finding_id), finding_code: finding.display_code, finding_title: finding[findingItem].title, reply: text, emotion,
+        finding_id: id(input.finding_id), finding_code: finding.display_code, finding_title: findingTitle(finding), reply: text, emotion,
       };
       await tx.final_conclusions.update({ where: { conclusion_id: row.conclusion_id }, data: { result_details: asJson({ ...d, confrontations: [...d.confrontations, entry] }) } });
     }
@@ -358,7 +362,7 @@ export async function submitConclusion(userId: bigint, caseId: bigint) {
 
     const [progress, findings, events, connections, people] = [
       await tx.case_progress.findUniqueOrThrow({ where: { progress_id: s.progressId }, select: { points_remaining: true, started_at: true } }),
-      await tx.findings.findMany({ where: { progress_id: s.progressId }, select: { ...srcFinding, display_code: true, [findingItem]: { select: { title: true } } } }),
+      await tx.findings.findMany({ where: { progress_id: s.progressId }, select: { ...srcFinding, display_code: true, crime_scenes: { select: { title: true } }, [findingItem]: { select: { title: true } } } }),
       await tx.timeline_events.findMany({
         where: { progress_id: s.progressId, event_id: { in: big(draft.event_ids) } },
         select: {
@@ -393,7 +397,7 @@ export async function submitConclusion(userId: bigint, caseId: bigint) {
     const confessions = score.outcome === "success" ? await confessionsOf(tx, score.people.correct) : new Map<string, string[]>();
     const details = buildResult({
       full, score, names, confessions, draft, preLines: preLines.lines,
-      findings: draft.finding_ids.map((f) => ({ id: f, code: findingOf.get(f)!.display_code, title: findingOf.get(f)![findingItem].title })),
+      findings: draft.finding_ids.map((f) => ({ id: f, code: findingOf.get(f)!.display_code, title: findingTitle(findingOf.get(f)!) })),
       events: orderedEvents.map((e) => ({ id: id(e.event_id), title: e.title, at: e.event_time.toISOString(), end: e.event_time_end?.toISOString() ?? null, precision: e.time_precision, person: e.linked_person_id === null ? null : names.get(id(e.linked_person_id)) ?? null })),
       connections: connections.map((c) => ({ id: id(c.connection_id), type: c.relation_type, label: c.custom_label })),
     });
@@ -495,7 +499,15 @@ async function toResult(row: Row, s: PlayerScope) {
   const d = row.result_details as unknown as ResultDetails;
   if (!row.submitted_at || d?.kind !== "result") throw new Error("finale: a submitted conclusion has no result");
   const pictures = await prisma.findings.findMany({ where: { progress_id: s.progressId, evidence_id: { in: big(d.evidence.chosen.map((f) => f.finding_id)) } }, select: findingSelect });
-  const [kase, cast] = await Promise.all([caseHead(s), castOf(s)]);
+  // the pictures of the two stories: the exhibit an event was put on the timeline with, or the one behind the true event when this player had it
+  const picture = { thumbnail_url: true, file_url: true } as const, pic = (e: { thumbnail_url: string | null; file_url: string | null } | null | undefined) => fileUrl(e?.thumbnail_url ?? e?.file_url);
+  const [kase, cast, own, real] = await Promise.all([
+    caseHead(s), castOf(s),
+    prisma.timeline_events.findMany({ where: { progress_id: s.progressId, event_id: { in: big(d.timeline.player.map((e) => e.event_id)) } }, select: { event_id: true, evidence_items: { select: picture } } }),
+    prisma.solution_timeline.findMany({ where: { case_id: s.caseId, match_evidence_id: { not: null } }, select: { seq: true, match_evidence_id: true } }),
+  ]);
+  const seen = await prisma.evidence_items.findMany({ where: { AND: [visibleEvidence(s), notInsideADevice(), { evidence_id: { in: real.flatMap((t) => t.match_evidence_id ?? []) } }] }, select: { evidence_id: true, ...picture } });
+  const ofEvent = new Map(own.map((e) => [id(e.event_id), pic(e.evidence_items)])), ofTruth = new Map(real.map((t) => [t.seq, pic(seen.find((e) => e.evidence_id === t.match_evidence_id))]));
   const url = new Map(pictures.map((f) => [id(f.evidence_id), fileUrl(f.crop_url ?? f[findingItem].thumbnail_url ?? f[findingItem].file_url)]));
   const { kind: _kind, v: _v, ...rest } = d;
   return {
@@ -509,6 +521,11 @@ async function toResult(row: Row, s: PlayerScope) {
     reasoning_text: row.reasoning_text,
     ...rest,
     evidence: { ...rest.evidence, chosen: rest.evidence.chosen.map((f) => ({ ...f, image_url: url.get(f.finding_id) ?? null })) },
+    timeline: {
+      ...rest.timeline,
+      player: rest.timeline.player.map((e) => ({ ...e, image_url: ofEvent.get(e.event_id) ?? null })),
+      truth: rest.timeline.truth.map((t) => ({ ...t, image_url: (t.matched_event_id ? ofEvent.get(t.matched_event_id) : null) ?? ofTruth.get(t.seq) ?? null })),
+    },
   };
 }
 
