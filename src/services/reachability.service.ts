@@ -52,7 +52,7 @@ export interface CaseGraph {
   comparisons: GComparison[]; criticalClueIds: string[]; knowledge: GKnowledge[];
 }
 
-export interface Finding { code: string; message: string; kind?: ItemKind | "clue" | "rule"; id?: string; item_code?: string | null; chain?: string[] }
+export interface Finding { code: string; message: string; kind?: ItemKind | "clue" | "rule" | "comparison"; id?: string; item_code?: string | null; chain?: string[] }
 export interface ReachabilityResult {
   problems: Finding[];
   warnings: Finding[];
@@ -95,7 +95,7 @@ function play(g: CaseGraph): State {
       if (s.files.has(r.on.id)) return true;
       return lab && comparable.has(key("evidence", r.on.id)) && s.visible.has(key("evidence", r.on.id));
     }
-    return lab && comparable.has(key("post", r.on.id)) && s.visible.has(key("post", r.on.id));   // posts: only the Lab
+    return comparable.has(key("post", r.on.id)) && s.visible.has(key("post", r.on.id));          // a post's picture: saved as a finding, or compared
   };
 
   const region = new Map(g.regions.map((x) => [x.id, x]));
@@ -149,7 +149,7 @@ export function solveReachability(g: CaseGraph): ReachabilityResult {
 
   /** a region the player can select in today (a finding) */
   const usable = (s: State, r: GRegion) =>
-    r.on.kind === "scene" ? s.scenes.has(r.on.id) : r.on.kind === "evidence" ? s.files.has(r.on.id) : false;
+    r.on.kind === "scene" ? s.scenes.has(r.on.id) : r.on.kind === "evidence" ? s.files.has(r.on.id) : s.visible.has(key("post", r.on.id));
   /** the player reaches the item when it is shown (or, for a file in a container, can be opened) */
   const reached = (s: State, i: GItem) => i.kind === "evidence" && i.containerClueId ? s.files.has(i.id) : s.visible.has(key(i.kind, i.id));
   const rulesFor = (i: GItem) => g.rules.filter((r) => r.target.kind === i.kind && r.target.id === i.id);
@@ -243,6 +243,28 @@ export function solveReachability(g: CaseGraph): ReachabilityResult {
     if (now.fired.has(r.id)) continue;
     const t = items.get(key(r.target.kind, r.target.id));
     if (t && reached(now, t)) warnings.push({ code: "DEAD_RULE", kind: "rule", id: r.id, message: `rule #${r.id} (${r.type}) for ${name(t)} never fires: ${whyNot(r)}` });
+  }
+  // Lab pairs: one that can never work blocks the publish, one that leads nowhere is only said
+  const regionOf = new Map(g.regions.map((r) => [r.id, r]));
+  for (const c of g.comparisons) {
+    const pair = [regionOf.get(c.regionA), regionOf.get(c.regionB)];
+    const on = (r: GRegion) => items.get(key(r.on.kind, r.on.id));
+    const at = { kind: "comparison" as const, id: c.id, item_code: clueName(c.clueId) };
+    const where = pair.map((r) => { const i = r && on(r); return i ? name(i) : "a missing region"; }).join(" and ");
+    const noFile = pair.filter((r) => r && r.on.kind !== "scene" && !on(r)?.comparable);
+    if (pair.some((r) => !r) || noFile.length) {
+      problems.push({ code: "COMPARISON_WITHOUT_PICTURE", ...at, message: `the Lab comparison of ${where} can never be made: ${noFile.map((r) => { const i = on(r!); return i ? name(i) : "a region"; }).join(" and ") || "a region"} has no picture or video` });
+      continue;
+    }
+    const out = pair.filter((r) => {
+      const i = on(r!);
+      return !i || !reached(now, i);
+    });
+    if (out.length)
+      problems.push({ code: "COMPARISON_UNREACHABLE", ...at, message: `the Lab comparison of ${where} can never be made: the player never reaches ${out.map((r) => { const i = on(r!); return i ? name(i) : "it"; }).join(" and ")}` });
+    const useful = g.rules.some((r) => r.clueId === c.clueId) || g.criticalClueIds.includes(c.clueId) || g.knowledge.some((k) => k.revealClueId === c.clueId);
+    if (!useful)
+      warnings.push({ code: "COMPARISON_LEADS_NOWHERE", ...at, message: `the Lab comparison of ${where} gives ${clueName(c.clueId)}, which reveals nothing and is not critical in the solution` });
   }
   for (const c of g.clues.filter((x) => x.container)) {
     const hasFiles = g.items.some((i) => i.containerClueId === c.id);

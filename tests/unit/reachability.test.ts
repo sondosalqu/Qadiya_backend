@@ -189,7 +189,7 @@ describe("containers", () => {
 });
 
 describe("the Forensic Lab", () => {
-  it.each([[true, []], [false, ["CRITICAL_CLUE_UNREACHABLE", "UNREACHABLE"]]])("an item reached only through a comparison; both sides have an image: %s", (comparable, expected) => {
+  it.each([[true, []], [false, ["COMPARISON_WITHOUT_PICTURE", "CRITICAL_CLUE_UNREACHABLE", "UNREACHABLE"]]])("an item reached only through a comparison; both sides have an image: %s", (comparable, expected) => {
     const g = graph();
     const ev = g.item("evidence", { comparable: true });
     const post = g.item("post", { personIds: [g.person().id], comparable });

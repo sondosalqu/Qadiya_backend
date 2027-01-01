@@ -26,10 +26,7 @@ Things that must be done before they become a problem. Each item says why and wh
   `container_clue_id` for the 14 exhibits of TEST-USB-01 but kept `collected_location` as it was.
   Then: `UPDATE evidence_items e SET collected_location = NULL FROM clues c WHERE c.clue_id = e.container_clue_id
   AND e.collected_location = c.code;` — so `collected_location` only means the place.
-- [ ] **Make two publish warnings errors, once their admin steps exist.** "Every container has a region on a scene"
-  (`CONTAINER_WITHOUT_REGION`) waits for the rectangles step, and "every hidden item has an unlock rule that
-  reveals it" (`HIDDEN_WITHOUT_UNLOCK_RULE`) waits for the rules step. They are warnings now, because as errors
-  no case could be published before those steps are built.
+- [x] The publish check refuses a case with a container nobody can open, or a hidden item no rule reveals.
 
 ## Admin case lifecycle
 
@@ -143,15 +140,17 @@ Development without the key: allowed, with a warning; signed links are OFF and o
 
 - [x] The Forensic Lab counts in the score: a clue only a comparison gives is "missed" when it was not collected, and a
   comparison saved as a finding is evidence (`tests/api/conclusion.test.ts`).
-- [ ] **No admin page writes `comparison_rules` yet.** A clue that only the Lab can give needs its pair of regions written in
-  the database; the publish check already reads them.
+- [x] The admin sets the Lab pairs in the case page ("Lab Comparisons"), draws regions on post pictures too, and the publish
+  check tests both (`tests/api/lab-setup.test.ts`). Nothing has to be written in the database by hand.
 - [ ] **Lab before/after, for Mayar to decide:** a player who compares two whole frames sees the change but gets no clue when
   the region is small: `hits()` in `lab.service.ts` wants the player's box to overlap the region by `min_overlap` (0.30).
   Until then, draw the region of B large, or lower "Match needed" before publishing.
-- [ ] **Text of `digital` evidence cannot be read:** OCR accepts `image` and `document` only, and the importer saves logs as `digital`,
-  even when the file is a picture (`NOT_READABLE`).
+- [x] Text of `digital` evidence is read when its file is a picture; a data file still answers `NOT_READABLE`.
 - [ ] **People whose sex the case does not say get a neutral automatic choice (a man).** The import review and the Characters
   page name them and ask. A case published before this cannot change any more, so its people stay as they are.
-- [ ] **The voice is not finished until a real line was heard.** It needs `GEMINI_API_KEY` in `.env`; the tests replace Google's answer.
+- [x] Real interview, confrontation and the 25 lines of one finale were answered by Gemini on 2027-01-01 (test branch).
+- [ ] **Gemini answers 503 at busy times** (seen once in that run). The player loses no points and can ask again; one automatic retry in
+  `gemini.service.ts` would hide most of them. For Mayar to decide.
+- [ ] **Check the voice model before 2027-01-30:** the preview model in `GEMINI_TTS_MODEL` is announced to stop then.
 - **QD-001 on the test branch has no solution** (`CASE_HAS_NO_SOLUTION`): it was saved as published on 2026-10-23, before
   the import API (2026-11-05) and the publish checks (2026-12-04, v4.9 and v4.10). A new case cannot get there.

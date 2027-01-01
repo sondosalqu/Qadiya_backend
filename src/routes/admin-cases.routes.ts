@@ -3,6 +3,7 @@ import { requireAuth, requireRole } from "../middleware/auth.js";
 import { uploadDocx, uploadMediaFile, uploadMediaFiles } from "../middleware/upload.js";
 import * as adminCasesController from "../controllers/admin-cases.controller.js";
 import * as gameRules from "../controllers/game-rules.controller.js";
+import * as comparisons from "../controllers/comparison-rules.controller.js";
 import * as knowledge from "../controllers/knowledge.controller.js";
 
 export const adminCasesRouter = Router();
@@ -33,6 +34,14 @@ adminCasesRouter.put("/:caseId/points", gameRules.updatePoints);
 adminCasesRouter.post("/:caseId/unlock-rules", gameRules.createRule);
 adminCasesRouter.put("/:caseId/unlock-rules/:ruleId", gameRules.updateRule);
 adminCasesRouter.delete("/:caseId/unlock-rules/:ruleId", gameRules.deleteRule);
+
+// Lab comparisons: two regions and the clue their comparison gives; clues the admin adds for them
+adminCasesRouter.get("/:caseId/comparison-rules", comparisons.getComparisons);
+adminCasesRouter.post("/:caseId/comparison-rules", comparisons.createComparison);
+adminCasesRouter.put("/:caseId/comparison-rules/:ruleId", comparisons.updateComparison);
+adminCasesRouter.delete("/:caseId/comparison-rules/:ruleId", comparisons.deleteComparison);
+adminCasesRouter.post("/:caseId/clues", comparisons.createClue);
+adminCasesRouter.delete("/:caseId/clues/:clueId", comparisons.deleteClue);
 
 // Character Knowledge of the case (read); PUT is per person: /api/admin/persons/:personId/knowledge
 adminCasesRouter.get("/:caseId/knowledge", knowledge.getKnowledge);

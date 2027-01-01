@@ -9,6 +9,7 @@ const id = (label: string) =>
 export const caseParamsSchema = z.object({ caseId: id("Case id") });
 export const sceneParamsSchema = z.object({ sceneId: id("Scene id") });
 export const evidenceParamsSchema = z.object({ evidenceId: id("Evidence id") });
+export const postParamsSchema = z.object({ postId: id("Post id") });
 
 const coord = z.number().min(0).max(1).transform((v) => Math.round(v * 1e5) / 1e5);
 

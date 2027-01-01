@@ -1,3 +1,4 @@
+import { hasReadablePage } from "./ocr.service.js";
 import { createHash } from "node:crypto";
 import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
@@ -72,7 +73,7 @@ async function loadSource(userId: bigint, input: EnhanceInput) {
   }
 
   const { file, progress } = await loadDeviceFileForPlayer(userId, input.id);
-  if (!["image", "document"].includes(file.media_type) || !file.file_url) {
+  if (!hasReadablePage(file) || !file.file_url) {
     throw new HttpError(422, "You can only enhance an image or a document", "NOT_ENHANCEABLE");
   }
   return {

@@ -11,10 +11,11 @@ import {
   unlockByClue,
 } from "./scene.service.js";
 import { cropImage, ocrImage, padBox, type Box } from "./ai.service.js";
-import { getCachedOcr } from "./ocr.service.js";
+import { getCachedOcr, hasReadablePage } from "./ocr.service.js";
 import { hasOpenedContainer, isLockedFor } from "./lock.service.js";
 import { formatTime, getFrame, loadVideoForPlayer } from "./frame.service.js";
 import { copyStoredFile, readStoredFile, removeStoredFile, saveFile, toPublicUrl } from "./storage.service.js";
+import { requirePlayerProgress, visiblePersons, visiblePosts } from "./player-access.service.js";
 import type { SaveFindingInput } from "../validators/finding.validator.js";
 
 
@@ -26,10 +27,11 @@ type NewFinding = {
   mediaType: string;
   fileUrl: string | null;
   thumbnailUrl: string | null;
-  createdVia: "manual" | "scene_selection" | "enhance" | "ocr" | "lab_comparison";
+  createdVia: "manual" | "scene_selection" | "enhance" | "ocr" | "lab_comparison" | "social_clue";
   srcEvidenceId?: bigint;
   srcComparisonId?: bigint;
   srcSceneId?: bigint;
+  srcPostId?: bigint;
   sel?: Box;
   cropKey?: string;
   matchedRegionId?: bigint;
@@ -98,6 +100,7 @@ export async function createFinding(f: NewFinding) {
         created_via: f.createdVia,
         src_evidence_id: f.srcEvidenceId,
         src_scene_id: f.srcSceneId,
+        src_post_id: f.srcPostId,
         src_comparison_id: f.srcComparisonId,
         sel_x: f.sel?.x,
         sel_y: f.sel?.y,
@@ -360,7 +363,7 @@ async function saveSceneObject(
 
 async function findSameSelection(opts: {
   progressId: bigint;
-  src: { src_scene_id: bigint } | { src_evidence_id: bigint };
+  src: { src_scene_id: bigint } | { src_evidence_id: bigint } | { src_post_id: bigint };
   createdVia: string;
   title: string;
   sel: Box;
@@ -474,7 +477,7 @@ async function saveFileArea(userId: bigint, input: { evidence_id: bigint } & Box
   const sel = cleanSelection(input);
   const { file, progress } = await loadDeviceFileForPlayer(userId, input.evidence_id);
 
-  if (!["image", "document"].includes(file.media_type) || !file.file_url) {
+  if (!hasReadablePage(file) || !file.file_url) {
     throw new HttpError(422, "You can only select an area inside an image or a document", "NOT_SELECTABLE");
   }
 
@@ -564,7 +567,7 @@ async function matchTextRegion(evidenceId: bigint, sel: Box) {
 async function saveTextSelection(userId: bigint, input: { evidence_id: bigint } & Box) {
   const sel = cleanSelection(input);
   const { file, progress } = await loadDeviceFileForPlayer(userId, input.evidence_id);
-  if (!["image", "document"].includes(file.media_type) || !file.file_url) {
+  if (!hasReadablePage(file) || !file.file_url) {
     throw new HttpError(422, "You can only read text from an image or a document", "NOT_READABLE");
   }
 
@@ -796,6 +799,73 @@ async function saveFrameText(userId: bigint, input: { evidence_id: bigint; time:
   };
 }
 
+// A picture of a social post: all of it, or the part the player drew. The post must be one this player
+// sees now (its author too); the finding keeps its own copy of the picture.
+async function savePost(userId: bigint, input: { case_id: bigint; post_id: bigint; box?: Box }) {
+  const scope = await requirePlayerProgress(userId, input.case_id);
+  const post = await prisma.social_posts.findFirst({
+    where: { AND: [visiblePosts(scope), { post_id: input.post_id, persons: visiblePersons(scope) }] },
+    select: { post_id: true, caption: true, platform: true, image_url: true, persons: { select: { full_name: true } } },
+  });
+  if (!post) throw new HttpError(404, "Post not found", "POST_NOT_FOUND");
+  if (!post.image_url) throw new HttpError(422, "This post has no picture to save", "POST_WITHOUT_PICTURE");
+
+  const sel = input.box ? cleanSelection(input.box) : null;
+  const match = await matchRegion({ post_id: post.post_id }, sel ?? { x: 0, y: 0, w: 1, h: 1 });
+  const title = `${sel ? "Selection" : "Photo"} · post by ${post.persons.full_name}`.slice(0, 200);
+
+  const same = async (db: Db = prisma): Promise<SavedResult | null> => {
+    const src = { src_post_id: post.post_id };
+    if (sel) {
+      return findSameSelection(
+        { progressId: scope.progressId, src, createdVia: "social_clue", title, sel, matchedRegionId: match?.region_id },
+        db,
+      );
+    }
+    const row = await db.findings.findFirst({
+      where: { progress_id: scope.progressId, ...src, created_via: "social_clue", sel_x: null },
+      select: { evidence_id: true, display_code: true, crop_url: true },
+    });
+    return row && {
+      finding_id: row.evidence_id.toString(), display_code: row.display_code, title,
+      image_url: toPublicUrl(row.crop_url), already_saved: true, notifications: [],
+    };
+  };
+  const again = await same();
+  if (again) return heal(again);
+
+  const key = sel ? await cropAndStore(post.image_url, sel) : await copyStoredFile(post.image_url, "findings");
+  const { created, existing } = await createUnlessSaved(
+    {
+      progressId: scope.progressId,
+      caseId: scope.caseId,
+      title,
+      description: post.caption,
+      mediaType: "image",
+      fileUrl: key,
+      thumbnailUrl: key,
+      createdVia: "social_clue",
+      srcPostId: post.post_id,
+      sel: sel ?? undefined,
+      cropKey: key,
+      matchedRegionId: match?.region_id,
+      clueId: match?.clue_id ?? undefined,
+      findExisting: same,
+    },
+    [key !== post.image_url ? key : null],
+  );
+  if (!created) return heal(existing!);
+
+  return {
+    finding_id: created.evidenceId.toString(),
+    display_code: created.displayCode,
+    title,
+    image_url: toPublicUrl(key),
+    already_saved: false,
+    notifications: created.notifications,
+  };
+}
+
 export async function saveFinding(userId: bigint, input: SaveFindingInput) {
   switch (input.kind) {
     case "device_file":
@@ -812,5 +882,7 @@ export async function saveFinding(userId: bigint, input: SaveFindingInput) {
       return saveVideoFrame(userId, input);
     case "frame_text":
       return saveFrameText(userId, input);
+    case "post":
+      return savePost(userId, input);
   }
 }
