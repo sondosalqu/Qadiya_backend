@@ -196,8 +196,8 @@ function changeInside(region: RuleRegion, side: Resolved, result: CompareResult)
     const box = inside(side.origin.box, c);
     const ix = Math.max(0, Math.min(box.x + box.w, r.x + r.w) - Math.max(box.x, r.x));
     const iy = Math.max(0, Math.min(box.y + box.h, r.y + r.h) - Math.max(box.y, r.y));
-    const area = box.w * box.h;
-    return area > 0 && (ix * iy) / area >= MIN_CHANGE_IN_REGION;
+    const smaller = Math.min(box.w * box.h, r.w * r.h);
+    return smaller > 0 && (ix * iy) / smaller >= MIN_CHANGE_IN_REGION;
   });
 }
 
