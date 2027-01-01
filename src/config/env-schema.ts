@@ -26,7 +26,7 @@ const EnvSchema = z.object({
   FILE_URL_SECRET: z.preprocess((v) => (v === "" ? undefined : v), z.string().optional()),
   GEMINI_API_KEY: z.preprocess((v) => (v === "" ? undefined : v), z.string().optional()),
   GEMINI_MODEL: z.string().default("gemini-3.5-flash-lite"),
-  GEMINI_TTS_MODEL: z.string().default("gemini-3.1-flash-tts-preview"),
+  GEMINI_TTS_MODEL: z.string().default("gemini-3.8-flash-tts"),
   GEMINI_TTS_DEFAULT_VOICE: z.string().default("Schedar"),
   // the narrator of the final scene; the people keep their interview voices
   GEMINI_NARRATOR_VOICE: z.string().default("Charon"),

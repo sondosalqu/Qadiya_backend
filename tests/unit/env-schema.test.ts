@@ -98,6 +98,6 @@ describe("the rest of the configuration is unchanged", () => {
   it("defaults are kept (port, upload folder, default interview voice)", () => {
     const r = checkEnv(base());
     expect(r.ok).toBe(true);
-    if (r.ok) expect([r.env.PORT, r.env.UPLOAD_DIR, r.env.GEMINI_TTS_DEFAULT_VOICE]).toEqual([4000, "uploads", "Schedar"]);
+    if (r.ok) expect([r.env.PORT, r.env.UPLOAD_DIR, r.env.GEMINI_TTS_DEFAULT_VOICE, r.env.GEMINI_TTS_MODEL]).toEqual([4000, "uploads", "Schedar", "gemini-3.8-flash-tts"]);
   });
 });

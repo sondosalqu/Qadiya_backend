@@ -1,6 +1,6 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHash, randomBytes } from "node:crypto";
-import { existsSync, rmSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 
 /* The spoken lines, the reading of a solution's events, and the voice request.
@@ -72,9 +72,12 @@ describe("the voice of the finale is the voice of the interviews", () => {
   const unique = (text: string) => `${text} ${randomBytes(6).toString("hex")}`;            // never a line that is in the cache already
   const before = env.GEMINI_API_KEY;
   const spy = vi.spyOn(globalThis, "fetch");
-  const sent = (i: number) => { const [url, init] = spy.mock.calls[i] as [string, RequestInit]; const b = JSON.parse(String(init.body)); return { url, prompt: b.contents[0].parts[0].text as string, voice: b.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName as string }; };
+  const sent = (i: number) => { const [url, init] = spy.mock.calls[i] as [string, RequestInit]; const b = JSON.parse(String(init.body)); const part = b.contents[0].parts[0]; return { url, text: part.text as string, style: part.speech_metadata?.style as string, voice: b.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName as string }; };
   const made: string[] = [];
-  const remember = (i: number, text: string) => { const { prompt, voice } = sent(i); const file = path.resolve("cache/tts", `${createHash("sha1").update(`${voice}|${prompt.slice(0, -text.length - 2)}|${text}`).digest("hex")}.wav`); made.push(file); return file; };
+  const sounds = () => { try { return readdirSync("cache/tts").map((f) => path.resolve("cache/tts", f)); } catch { return []; } };
+  const old = new Set(sounds());
+  /** the sound files made since the last call (removed at the end) */
+  const remember = () => { const fresh = sounds().filter((f) => !old.has(f)); fresh.forEach((f) => old.add(f)); made.push(...fresh); return fresh; };
 
   beforeEach(() => { spy.mockReset(); env.GEMINI_API_KEY = "test-key"; });
   afterAll(() => { spy.mockRestore(); env.GEMINI_API_KEY = before; for (const f of made) rmSync(f, { force: true }); });
@@ -86,10 +89,11 @@ describe("the voice of the finale is the voice of the interviews", () => {
     expect(spy).toHaveBeenCalledTimes(1);                                     // asked twice at once, paid once
     expect(sent(0).url).toContain(`/${encodeURIComponent(env.GEMINI_TTS_MODEL)}:generateContent`);
     expect(sent(0).voice).toBe("Kore");
-    expect(sent(0).prompt).toMatch(/^Say this nervously/);
+    expect(sent(0).text).toBe(text);                                          // the model reads the text word for word: no instructions in it
+    expect(sent(0).style).toMatch(/^nervously/);
     expect(a).toEqual(b);
     expect(a).toMatchObject({ line_id: "x:1", text, emotion: "nervous", voice: "Kore", mime: "audio/wav" });
-    expect(existsSync(remember(0, text))).toBe(true);
+    expect(remember()).toHaveLength(1);
     const interview = await speak({ text, voice: "Kore", mood: "nervous" });
     expect(spy).toHaveBeenCalledTimes(1);                                     // the interview finds it in the cache
     expect(interview.audio_base64).toBe(a.audio_base64);
@@ -98,8 +102,9 @@ describe("the voice of the finale is the voice of the interviews", () => {
   it("every feeling of the finale has a mood the interview voice knows", async () => {
     spy.mockImplementation(async () => ok());
     const styles: string[] = [];
-    for (const e of EMOTIONS) { const text = unique(e); await speakLine(line(text, "7", e)); const i = spy.mock.calls.length - 1; remember(i, text); styles.push(sent(i).prompt.slice(0, -text.length - 2)); }
+    for (const e of EMOTIONS) { const text = unique(e); await speakLine(line(text, "7", e)); const i = spy.mock.calls.length - 1; remember(); styles.push(sent(i).style); }
     const calm = styles[EMOTIONS.indexOf("neutral")];
+    expect(styles.every(Boolean)).toBe(true);
     expect(EMOTIONS.filter((e, i) => e !== "neutral" && styles[i] === calm)).toEqual([]);
   });
 
