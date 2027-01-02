@@ -174,7 +174,10 @@ async function savedCases(original: Extraction, edited: Partial<Extraction>, cha
     if (change) { change.approval = true; change.reasons = [...change.reasons, { code: "FILE_NUMBER_EXISTS", message }]; }
     return [{ level: "warning", code: "FILE_NUMBER_EXISTS", ...at, existing: source, message }];
   }
-  return found.slice(0, 1).map((c) => ({ level: "warning", code: "SAME_TITLE_EXISTS", ...at, path: "case.title", existing: c,
+  // the title as edited here first, then the title of the file
+  const now = titles[0]?.toLowerCase();
+  const same = found.find((c) => c.title.toLowerCase() === now) ?? found[0];
+  return (same ? [same] : []).map((c) => ({ level: "warning", code: "SAME_TITLE_EXISTS", ...at, path: "case.title", existing: c,
     message: `Another case has the same title: ${c.case_number}, ${described(c)}. Check that this is not the same case again.` }));
 }
 

@@ -72,9 +72,9 @@ describe("validate: voice, look and limits", () => {
     const none = await post("validate", numbered("V", (x) => { x.characters[0].voice_name = null; }));
     expect([none.body.ready, warningsOf(none), errorsOf(none)]).toEqual([true, ["VOICE_NOT_SET"], []]);
     const noSheets = await post("validate", numbered("V", (x) => { x.characters = []; }));
-    expect([noSheets.body.ready, noSheets.body.problems]).toEqual([true, []]);
+    expect([noSheets.body.ready, problemsOf(noSheets)]).toEqual([true, []]);
     const older = await post("validate", numbered("V", (x) => { delete x.characters; }));
-    expect([older.body.ready, older.body.problems]).toEqual([true, []]);
+    expect([older.body.ready, problemsOf(older)]).toEqual([true, []]);
     for (const v of ["Rami", "", "Charon2", "default"]) {
       const bad = await post("validate", numbered("V", (x) => { x.characters[0].voice_name = v; }));
       expect([bad.body.ready, errorsOf(bad)], v).toEqual([false, ["UNKNOWN_VOICE"]]);
