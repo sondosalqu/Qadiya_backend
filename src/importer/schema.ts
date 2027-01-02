@@ -78,9 +78,30 @@ export const documentSchema = z.object({
   date_added: z.string().nullable(),
 });
 
+/* The 3D look of a person: the one definition, for the register, the character sheets, the admin page and the game.
+   Every key is optional; a missing one = what the chosen model has. Nothing is guessed from the name. */
+const hexColor = z.string().regex(/^#[0-9a-fA-F]{6}$/, "A colour is #RRGGBB").transform((v) => v.toUpperCase());
+const shape = z.number().min(-1).max(1).optional();                 // 0 = the model's own face
+export const appearanceSchema = z.object({
+  base_id: z.string().trim().min(1).max(40).optional(),             // the model of the character library; missing = chosen by the server
+  sex: z.enum(["male", "female"]).optional(),
+  build: z.enum(["slim", "average", "heavy", "muscular"]).optional(),
+  skin_tone: hexColor.optional(),
+  hair_style: z.enum(["short", "long", "bald", "bob", "bun"]).optional(),
+  hair_color: hexColor.optional(),
+  facial_hair: z.enum(["none", "beard", "mustache"]).optional(),
+  headwear: z.enum(["none", "hijab"]).optional(),
+  headwear_color: hexColor.optional(),
+  glasses: z.boolean().optional(),
+  shirt_color: hexColor.optional(),
+  trousers_color: hexColor.optional(),
+  face_width: shape, jaw_length: shape, nose_size: shape,
+  height: z.number().min(140).max(210).optional(),                  // centimetres
+}).strict();
+
 export const personSchema = z.object({
   key: personKey,                                  // from the file ("Ref." column) or generated in order of appearance
-  name: z.string().trim().min(2),
+  name: z.string().trim().min(2, "A person's name needs at least 2 characters"),
   aliases: z.array(z.string()),                    // "O. Khatib", "Khatib", "Mr. Rami" ...
   role: z.enum(["victim", "suspect", "witness", "related"]),
   status_label: z.string().nullable(),
@@ -89,6 +110,10 @@ export const personSchema = z.object({
   relation_to_victim: z.string().nullable(),
   bio: z.string().nullable(),
   stated_alibi: z.string().nullable(),
+  // Can the player interview / confront this person? null = the default rule (interrogableOf),
+  // true / false = the admin's own choice in the review. Missing (an older request) = null.
+  interrogable: z.boolean().nullable().default(null),
+  appearance: appearanceSchema.nullable().default(null),
   hidden, source, confidence,
 });
 
@@ -241,11 +266,67 @@ export const suggestionsSchema = z.object({
   })),
 });
 
+// ----- character sheets (Part C, section 8): SECRET, see S2 -----
+// What makes the character admit a fact: ONE thing that exists in this file. An exhibit or a post becomes
+// its clue when the case is saved (clueFor); a clue is never made for a reference that does not exist.
+export const revealRef = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("evidence"), key: evidenceKey }),
+  z.object({ kind: z.literal("post"), key: postKey }),
+  z.object({ kind: z.literal("clue"), key: clueKey }),          // a clue candidate or a container of this file
+]);
+export const characterFactSchema = z.object({
+  fact: z.string().trim().min(1),
+  disclosure: z.enum(["free", "on_confront", "never"]),
+  truthful: z.boolean(),                           // false = a lie. Always written in the file, never a default
+  revealed_by: revealRef.nullable(),
+}).refine((f) => (f.disclosure === "on_confront") === (f.revealed_by !== null),
+  { message: "A fact has a reveal reference when, and only when, it is revealed on confrontation", path: ["revealed_by"] });
+export const characterSheetSchema = z.object({
+  person: personKey,
+  personality: z.string().nullable(),
+  speaking_style: z.string().nullable(),
+  voice_name: z.string().nullable(),               // as written; checked against the interview voices by the service
+  appearance: z.record(z.string(), z.union([z.string(), z.boolean(), z.number()])).nullable(),   // same: checked by the service
+  facts: z.array(characterFactSchema),
+  source,
+});
+/* What section 8 says but could not be accepted. Nothing written there disappears in silence: each item keeps
+   its original text, its place and every reason, and the case cannot be saved while one is still open. An item
+   leaves the list only when the admin corrects it (it becomes a sheet, a fact or a field above) or removes it on
+   purpose: then it stays here with removed = true, and the result of the import lists it under "not saved".
+   `draft` holds only the values that were written clearly; an unclear one is null (never a guess). */
+const rejectedBase = {
+  source: z.string(),                              // "C1 > 8. Character Sheets > Character: Rami Qadri"
+  original: z.string().min(1),                     // everything that was written, as text
+  reasons: z.array(z.object({ code: z.string(), message: z.string() })).min(1),
+  removed: z.boolean().default(false),
+};
+const rejectedPerson = personKey.nullable();       // whose sheet it is in; null = not known (an item inside a rejected sheet)
+const rejectedFactSchema = z.object({
+  kind: z.literal("fact"), person: rejectedPerson, ...rejectedBase,
+  draft: z.object({
+    fact: z.string(),
+    disclosure: characterFactSchema.shape.disclosure.nullable(),
+    truthful: z.boolean().nullable(),
+    revealed_by: revealRef.nullable(),
+  }),
+});
+const rejectedFieldSchema = z.object({ kind: z.literal("field"), person: rejectedPerson, ...rejectedBase, label: z.string(), value: z.string() });
+const rejectedBlockSchema = z.object({ kind: z.literal("block"), person: rejectedPerson, ...rejectedBase, title: z.string() });
+const rejectedSheetSchema = z.object({
+  kind: z.literal("sheet"), ...rejectedBase,
+  name: z.string(),                                // the name as written; the admin chooses the person
+  sheet: characterSheetSchema.omit({ person: true, source: true }),
+  inner: z.array(z.discriminatedUnion("kind", [rejectedFactSchema, rejectedFieldSchema, rejectedBlockSchema])),
+});
+export const rejectedCharacterSchema = z.discriminatedUnion("kind", [rejectedSheetSchema, rejectedFactSchema, rejectedFieldSchema, rejectedBlockSchema]);
+
 export const issueSchema = z.object({
   level: z.enum(["error", "warning"]),
   code: z.string(),                                // MISSING_PART_C, UNKNOWN_PERSON, BAD_DATE ...
   message: z.string(),
   location: z.string().nullable(),
+  original: z.string().optional(),                 // the text of the file that is NOT in this extraction because of it
 });
 
 export const unclassifiedSchema = z.object({
@@ -273,6 +354,9 @@ export const extractionSchema = z.object({
   ground_truth: groundTruthSchema.nullable(),      // null is allowed HERE so the admin gets a full error report
   containers: z.array(containerSchema).default([]),
   clue_candidates: z.array(clueCandidateSchema),
+  // a file (or an older request) without section 8 has none
+  characters: z.array(characterSheetSchema).default([]),
+  characters_rejected: z.array(rejectedCharacterSchema).default([]),
   suggestions: suggestionsSchema,
   issues: z.array(issueSchema),
   unclassified: z.array(unclassifiedSchema),
@@ -332,6 +416,7 @@ function checkExtractionRefs(x: z.infer<typeof extractionSchema>, ctx: Ctx): Key
   x.clue_candidates.forEach((c, i) => c.refs.forEach((r, j) => needRef(k, r, ["clue_candidates", i, "refs", j], ctx)));
   uniqueKeys(x.clue_candidates, ["clue_candidates"], ctx);
   checkContainers(x, k, ctx);
+  checkCharacters(x, k, ctx);
 
   const g = x.ground_truth;
   if (g) {
@@ -354,6 +439,25 @@ function checkExtractionRefs(x: z.infer<typeof extractionSchema>, ctx: Ctx): Key
     if (new Set(seqs).size !== seqs.length) ctx.addIssue({ code: "custom", path: [...gp, "timeline"], message: "Duplicate timeline seq" });
   }
   return k;
+}
+
+// character sheets: a known person, one sheet each, and every reveal reference exists in this case
+function checkCharacters(x: z.infer<typeof extractionSchema>, k: Keys, ctx: Ctx) {
+  const clues = new Set([...x.clue_candidates.map((c) => c.key), ...x.containers.map((c) => c.key)]);
+  const seen = new Set<string>();
+  x.characters.forEach((c, i) => {
+    need(k.person, c.person, ["characters", i, "person"], ctx, "person");
+    if (seen.has(c.person)) ctx.addIssue({ code: "custom", path: ["characters", i, "person"], message: `${c.person} has two character sheets` });
+    seen.add(c.person);
+    c.facts.forEach((f, j) => {
+      const r = f.revealed_by;
+      if (r) need(r.kind === "clue" ? clues : k[r.kind], r.key, ["characters", i, "facts", j, "revealed_by", "key"], ctx, r.kind);
+    });
+  });
+  // an open rejected item belongs to a person of the file (its form writes into that person's sheet)
+  x.characters_rejected.forEach((r, i) => {
+    if (!r.removed && r.kind !== "sheet") need(k.person, r.person, ["characters_rejected", i, "person"], ctx, "person");
+  });
 }
 
 // containers: every "Found In" points to a container of the right kind, one level only, no loops
@@ -399,6 +503,7 @@ function checkContainers(x: z.infer<typeof extractionSchema>, k: Keys, ctx: Ctx)
    - has a ground truth (Part C present)
    - has no "error" issue
    - has no unclassified block left (the admin must classify or dismiss it)
+   - has no open rejected item of the character sheets (corrected, or removed on purpose)
    - has unique keys and NO reference to a missing key                       */
 export const importReadyExtractionSchema = extractionSchema
   .extend({ ground_truth: groundTruthSchema })
@@ -407,6 +512,9 @@ export const importReadyExtractionSchema = extractionSchema
       ctx.addIssue({ code: "custom", path: ["issues"], message: "Resolve all errors before importing" });
     if (x.unclassified.length > 0)
       ctx.addIssue({ code: "custom", path: ["unclassified"], message: "Classify or dismiss all unclassified blocks" });
+    x.characters_rejected.forEach((r, i) => {
+      if (!r.removed) ctx.addIssue({ code: "custom", path: ["characters_rejected", i], message: "Correct or remove this part of the character sheets" });
+    });
     checkExtractionRefs(x, ctx);
   });
 
@@ -530,5 +638,16 @@ export const casePackageSchema = z.object({
 });
 
 export type Extraction = z.infer<typeof extractionSchema>;
+export type RevealRef = z.infer<typeof revealRef>;
+export type CharacterSheet = z.infer<typeof characterSheetSchema>;
+export type RejectedCharacter = z.infer<typeof rejectedCharacterSchema>;
+
+/** A person can be interviewed unless the admin chose otherwise; by default the victim cannot.
+    "The victim" is what the admin confirmed in the review: case.victim, or the role "victim".
+    Never guessed from a name or free text. */
+export function interrogableOf(p: { key: string; role: string; interrogable?: boolean | null }, victim: string | null): boolean {
+  if (typeof p.interrogable === "boolean") return p.interrogable;
+  return !(p.key === victim || p.role === "victim");
+}
 export type GameDesign = z.infer<typeof gameDesignSchema>;
 export type CasePackage = z.infer<typeof casePackageSchema>;

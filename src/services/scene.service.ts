@@ -1,8 +1,11 @@
 import { prisma } from "../lib/prisma.js";
+import type { Prisma } from "../generated/prisma/client.js";
 import { HttpError } from "../utils/HttpError.js";
 import { toPublicUrl } from "./storage.service.js";
 import { signedFileUrl } from "./file-access.service.js";
-import { isLockedFor, tryUnlock } from "./lock.service.js";
+import { hasReadablePage } from "./ocr.service.js";
+import { isLockedFor, recordContainerOpen, tryUnlock } from "./lock.service.js";
+import { messagesForUnlocks } from "./notification.service.js";
 import type { InspectInput } from "../validators/scene.validator.js";
 
 
@@ -105,7 +108,7 @@ export async function findRegionAt(sceneId: bigint, x: number, y: number, tolera
   const hits = regions
     .map((r) => ({ r, x: r.x.toNumber(), y: r.y.toNumber(), w: r.w.toNumber(), h: r.h.toNumber() }))
     .filter((b) => {
-      const p = b.r.region_type === "object" ? pad : 0; // الهامش بس للمخفي
+      const p = b.r.region_type === "object" ? pad : 0; 
       return x >= b.x - p && x <= b.x + b.w + p && y >= b.y - p && y <= b.y + b.h + p;
     })
     .sort((a, b) => a.w * a.h - b.w * b.h);
@@ -124,7 +127,7 @@ export function iou(a: Box, b: Box) {
   return inter / (a.w * a.h + b.w * b.h - inter);
 }
 
-export async function matchRegion(where: { scene_id: bigint } | { evidence_id: bigint }, sel: Box) {
+export async function matchRegion(where: { scene_id: bigint } | { evidence_id: bigint } | { post_id: bigint }, sel: Box) {
   const regions = await prisma.image_regions.findMany({ where });
 
   let best: (typeof regions)[number] | null = null;
@@ -140,14 +143,22 @@ export async function matchRegion(where: { scene_id: bigint } | { evidence_id: b
 }
 
 
-export async function unlockByClue(progressId: bigint, caseId: bigint, clueId: bigint) {
-  const rules = await prisma.unlock_rules.findMany({
+// Writes the unlocks this clue fires for the player and returns what the response may say now: only
+// items the player can already see, with the Step 3.8 rules (notification.service). Never the admin's
+// notify_message of an item that is still hidden; that one waits for GET /cases/:caseId/notifications.
+export async function unlockByClue(
+  progressId: bigint,
+  caseId: bigint,
+  clueId: bigint,
+  db: Prisma.TransactionClient = prisma,
+) {
+  const rules = await db.unlock_rules.findMany({
     where: { case_id: caseId, trigger_type: "clue_found", trigger_clue_id: clueId },
     select: { rule_id: true, notify_message: true },
   });
   if (rules.length === 0) return [];
 
-  const already = await prisma.progress_unlocks.findMany({
+  const already = await db.progress_unlocks.findMany({
     where: { progress_id: progressId, rule_id: { in: rules.map((r) => r.rule_id) } },
     select: { rule_id: true },
   });
@@ -155,12 +166,14 @@ export async function unlockByClue(progressId: bigint, caseId: bigint, clueId: b
   const fresh = rules.filter((r) => !done.has(r.rule_id.toString()));
   if (fresh.length === 0) return [];
 
-  await prisma.progress_unlocks.createMany({
+  await db.progress_unlocks.createMany({
     data: fresh.map((rule) => ({ progress_id: progressId, rule_id: rule.rule_id })),
     skipDuplicates: true,
   });
 
-  return fresh.map((r) => r.notify_message).filter((m): m is string => !!m);
+  const owner = await db.case_progress.findUnique({ where: { progress_id: progressId }, select: { user_id: true } });
+  if (!owner) return [];
+  return messagesForUnlocks({ userId: owner.user_id, caseId, progressId }, fresh.map((r) => r.rule_id), db);
 }
 
 
@@ -208,7 +221,7 @@ export async function inspectPoint(userId: bigint, sceneId: bigint, input: Inspe
     return { type: "object" as const, ...base };
   }
 
-  // جهاز مقفول بكلمة سر: ما بنكشف ولا إشي، ولا حتى أسماء الملفات
+ 
   if (kind === "device" && (await isLockedFor(progress.progress_id, clue.clue_id))) {
     return {
       type: "device" as const,
@@ -223,6 +236,9 @@ export async function inspectPoint(userId: bigint, sceneId: bigint, input: Inspe
       notifications: [] as string[],
     };
   }
+
+ 
+  await recordContainerOpen(progress.progress_id, clue);
 
   const notifications = await unlockByClue(progress.progress_id, scene.case_id, clue.clue_id);
   const files = await getContainerFiles(userId, progress.progress_id, scene.case_id, clue.clue_id);
@@ -287,6 +303,7 @@ export async function unlockDevice(userId: bigint, sceneId: bigint, clueId: bigi
   }
 
   await tryUnlock(progress.progress_id, clue.clue_id, clue.title, password);
+  await recordContainerOpen(progress.progress_id, clue);
 
   const notifications = await unlockByClue(progress.progress_id, scene.case_id, clue.clue_id);
   const files = await getContainerFiles(userId, progress.progress_id, scene.case_id, clue.clue_id);
@@ -303,7 +320,6 @@ export async function unlockDevice(userId: bigint, sceneId: bigint, clueId: bigi
 }
 
 
-// الروابط موقّعة (/api/files/...): بتفتح بس لهاللاعب، ولمدة محدودة
 async function getContainerFiles(userId: bigint, progressId: bigint, caseId: bigint, containerClueId: bigint) {
   const files = await prisma.evidence_items.findMany({
     where: {
@@ -329,5 +345,7 @@ async function getContainerFiles(userId: bigint, progressId: bigint, caseId: big
     file_url: signedFileUrl(f.file_url, f.evidence_id, userId),
     thumbnail_url: signedFileUrl(f.thumbnail_url, f.evidence_id, userId, "thumb"),
     modified_at: f.collected_at?.toISOString() ?? null,
+    // the signed link has no file extension, so the game cannot tell by itself that a digital file is a picture
+    readable: hasReadablePage(f),
   }));
 }

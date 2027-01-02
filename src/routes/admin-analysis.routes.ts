@@ -14,3 +14,4 @@ adminAnalysisRouter.post("/evidence/:evidenceId/frame", controller.evidenceFrame
 adminAnalysisRouter.get("/cases/:caseId/regions", regions.caseRegions);
 adminAnalysisRouter.put("/scenes/:sceneId/regions", regions.saveSceneRegions);
 adminAnalysisRouter.put("/evidence/:evidenceId/regions", regions.saveEvidenceRegions);
+adminAnalysisRouter.put("/posts/:postId/regions", regions.savePostRegions);

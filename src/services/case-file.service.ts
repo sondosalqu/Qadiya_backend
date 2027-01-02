@@ -1,4 +1,5 @@
 import type { Prisma } from "../generated/prisma/client.js";
+import { looksOf, type LookOf } from "./character-look.service.js";
 import { env } from "../config/env.js";
 import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
@@ -28,7 +29,7 @@ import {
 // TODO stage 5: one storage scheme, then toPublicUrl alone.
 // Signed (utils/signedFiles.ts): every caller passes a link of an item the visibility filters
 // above already let through for this player, so a signed link is never sent for a locked item.
-function fileUrl(stored: string | null | undefined): string | null {
+export function fileUrl(stored: string | null | undefined): string | null {
   if (!stored) return null;
   const link = stored.startsWith(MEDIA_PREFIX) ? `${env.PUBLIC_BASE_URL.replace(/\/+$/, "")}${stored}` : toPublicUrl(stored);
   return signFileLink(link);
@@ -50,13 +51,14 @@ type PersonRow = Prisma.personsGetPayload<{ select: typeof personSelect }>;
 async function interviewedIds(s: PlayerScope, personIds: bigint[]): Promise<Set<string>> {
   if (personIds.length === 0) return new Set();
   const rows = await prisma.interview_sessions.findMany({
-    where: { progress_id: s.progressId, person_id: { in: personIds } },
+    // a room that was opened but where nobody answered yet is not an interview (and was not charged)
+    where: { progress_id: s.progressId, person_id: { in: personIds }, last_message_at: { not: null } },
     select: { person_id: true },
   });
   return new Set(rows.map((r) => id(r.person_id)));
 }
 
-function toPlayerPerson(p: PersonRow, interviewed: Set<string>) {
+function toPlayerPerson(p: PersonRow, interviewed: Set<string>, looks: Map<string, LookOf>) {
   return {
     person_id: id(p.person_id),
     code: p.code,
@@ -69,6 +71,7 @@ function toPlayerPerson(p: PersonRow, interviewed: Set<string>) {
     bio: p.bio,
     stated_alibi: p.stated_alibi,
     photo_url: fileUrl(p.photo_url),
+    appearance: looks.get(id(p.person_id))?.look ?? null,
     is_interrogable: p.is_interrogable,
     interview_started: interviewed.has(id(p.person_id)),
   };
@@ -195,8 +198,9 @@ export async function listPeople(userId: bigint, caseId: bigint) {
     select: personSelect,
     orderBy: [{ display_order: "asc" }, { person_id: "asc" }],
   });
-  const interviewed = await interviewedIds(s, people.map((p) => p.person_id));
-  return { people: people.map((p) => toPlayerPerson(p, interviewed)) };
+  const ids = people.map((p) => p.person_id);
+  const [interviewed, looks] = await Promise.all([interviewedIds(s, ids), looksOf(prisma, s.caseId)]);
+  return { people: people.map((p) => toPlayerPerson(p, interviewed, looks)) };
 }
 
 /** GET /api/cases/:caseId/people/:personId — profile, connections, statements. A hidden person is 404, like a missing one. */
@@ -210,7 +214,7 @@ export async function getPerson(userId: bigint, caseId: bigint, personId: bigint
   });
   if (!p) throw new HttpError(404, "Person not found", "PERSON_NOT_FOUND");
 
-  const [connections, statements, interviewed] = await Promise.all([
+  const [connections, statements, interviewed, looks] = await Promise.all([
     // the connection is visible AND both people are visible
     prisma.person_connections.findMany({
       where: {
@@ -234,11 +238,12 @@ export async function getPerson(userId: bigint, caseId: bigint, personId: bigint
       orderBy: [{ display_order: "asc" }, { statement_id: "asc" }],
     }),
     interviewedIds(s, [personId]),
+    looksOf(prisma, s.caseId),
   ]);
 
   return {
     person: {
-      ...toPlayerPerson(p, interviewed),
+      ...toPlayerPerson(p, interviewed, looks),
       connections: connections.map((c) => {
         const aIsHim = c.person_a_id === personId;
         return {

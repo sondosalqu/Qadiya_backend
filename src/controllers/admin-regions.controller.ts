@@ -2,6 +2,7 @@ import type { Request, Response } from "express";
 import {
   caseParamsSchema,
   evidenceParamsSchema,
+  postParamsSchema,
   saveRegionsSchema,
   sceneParamsSchema,
 } from "../validators/admin-regions.validator.js";
@@ -22,4 +23,10 @@ export async function saveEvidenceRegions(req: Request, res: Response) {
   const { evidenceId } = evidenceParamsSchema.parse(req.params);
   const body = saveRegionsSchema.parse(req.body ?? {});
   res.json(await regions.saveRegions({ kind: "evidence", id: evidenceId }, body.regions));
+}
+
+export async function savePostRegions(req: Request, res: Response) {
+  const { postId } = postParamsSchema.parse(req.params);
+  const body = saveRegionsSchema.parse(req.body ?? {});
+  res.json(await regions.saveRegions({ kind: "post", id: postId }, body.regions));
 }

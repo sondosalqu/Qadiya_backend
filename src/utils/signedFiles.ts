@@ -81,6 +81,10 @@ export function verifyFileSignature(key: string, exp: unknown, sig: unknown, now
   if (e > now + FILE_LINK_TTL_SECONDS + CLOCK_SKEW_SECONDS) return false;  // made up, too far ahead
   const expected = hmac(key, e);
   const given = Buffer.from(sig, "base64url");
+  // 43 base64url characters carry 258 bits for 256: the last character has 2 unused bits, which the
+  // decoder ignores, so 4 spellings decode to the same bytes. Accept only the canonical one, the only
+  // one signFileKey ever produces (no secret is involved in this comparison).
+  if (given.toString("base64url") !== sig) return false;
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
 

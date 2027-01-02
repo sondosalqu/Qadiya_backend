@@ -107,6 +107,10 @@ export function listRows(blocks: Block[], minFields = 2): { cells: string[]; blo
 
 export const cellOf =(row: string[], idx: number) => (idx >= 0 ? (row[idx] ?? "").trim() || null : null);
 
+// everything written in the blocks, tables row by row: what an issue keeps as `original`
+export const writtenOf = (blocks: Block[]) =>
+  blocks.map((b) => (b.kind === "table" ? b.rows.map((r) => r.join(" | ")).join("\n") : b.text)).join("\n").trim();
+
 // plain text of paragraphs (not tables), one paragraph per line
 export const textOf = (blocks: Block[]) =>
   blocks.filter((b) => b.kind !== "table").map((b) => (b as { text: string }).text).join("\n").trim();

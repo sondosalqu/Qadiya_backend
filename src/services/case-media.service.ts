@@ -3,6 +3,8 @@ import { HttpError } from "../utils/HttpError.js";
 import { checkVideo, kindOf, processImage, type MediaKind } from "../utils/media.js";
 import { removeUrls, storage } from "./storage.service.js";
 import { signFileLink } from "../utils/signedFiles.js";
+import { NOT_A_DRAFT, withDraftCase, type Tx } from "./draft-guard.service.js";
+import { removeUnreferenced } from "./file-refs.service.js";
 
 /* =====================================================================
    صور وفيديوهات القضية (للأدمن، بعد Save as draft وقبل Publish)
@@ -32,15 +34,18 @@ export interface UploadFile { originalname: string; mimetype: string; buffer: Bu
 const pad2 = (n: number) => String(n).padStart(2, "0");
 const slug = (s: string) => s.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
 
-async function draftCase(caseId: bigint) {
+type Db = Tx | typeof prisma;
+
+/** a quick answer before a big file is processed; withDraftCase decides for real (under the lock) */
+async function draftOrFail(caseId: bigint) {
   const c = await prisma.cases.findUnique({ where: { case_id: caseId }, select: { publish_status: true } });
   if (!c) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
-  if (c.publish_status !== "draft") throw new HttpError(409, "Media can only be changed while the case is a draft", "NOT_A_DRAFT");
+  if (c.publish_status !== "draft") throw new HttpError(409, "Media can only be changed while the case is a draft", NOT_A_DRAFT);
 }
 
 // ---------- the slots ----------
-export async function listSlots(caseId: bigint): Promise<MediaSlot[]> {
-  const c = await prisma.cases.findUnique({
+export async function listSlots(caseId: bigint, db: Db = prisma): Promise<MediaSlot[]> {
+  const c = await db.cases.findUnique({
     where: { case_id: caseId },
     select: {
       case_number: true, title: true, cover_image_url: true,
@@ -103,77 +108,94 @@ function slotForName(fileName: string, slots: MediaSlot[]): MediaSlot | null {
 }
 
 // ---------- write one file into one slot ----------
-async function store(slot: MediaSlot, file: UploadFile) {
+/* 1. checks (outside the lock): the case is a draft, the slot exists and takes this kind of file
+   2. the file is processed and stored (outside the lock: it can take a while)
+   3. one transaction under the case lock: reads the slot again (its current file), writes the link
+   4. failed anywhere after 2 → the new files are removed (nothing points to them)
+      committed → the file it replaced is removed, unless another row still uses it */
+function kindFor(slot: MediaSlot, file: UploadFile): MediaKind {
   const kind = kindOf(file.originalname, file.mimetype);
   if (!kind) throw new HttpError(422, "Only JPEG, PNG, WebP images and MP4, WebM videos are accepted", "UNSUPPORTED_FILE");
   if (!slot.accepts.includes(kind))
     throw new HttpError(422, `This slot needs ${slot.accepts.includes("video") ? "a video" : "an image"}`, "WRONG_MEDIA_KIND");
-
-  const media = kind === "image" ? await processImage(file.buffer) : checkVideo(file.buffer, file.originalname);
-  const main = await storage.save(media.main, media.mime);
-  let thumb: { url: string } | null = null;
-  const id = BigInt(slot.id);
-
-  // from here any failure (saving the thumbnail, or the database) removes what was just written: nothing is left orphaned
-  try {
-    if (media.kind === "image" && slot.target === "evidence") thumb = await storage.save(media.thumb, media.mime);
-    switch (slot.target) {
-      case "cover":
-        await prisma.cases.update({ where: { case_id: id }, data: { cover_image_url: main.url, updated_at: new Date() } });
-        break;
-      case "person":
-        await prisma.persons.update({ where: { person_id: id }, data: { photo_url: main.url } });
-        break;
-      case "scene":
-        await prisma.crime_scenes.update({
-          where: { scene_id: id },
-          data: { image_url: main.url, image_width: media.kind === "image" ? media.width : null, image_height: media.kind === "image" ? media.height : null },
-        });
-        break;
-      case "evidence":
-        await prisma.evidence_items.update({ where: { evidence_id: id }, data: { file_url: main.url, thumbnail_url: thumb?.url ?? null } });
-        break;
-      case "post":
-        await prisma.social_posts.update({ where: { post_id: id }, data: { image_url: main.url } });
-        break;
-    }
-  } catch (err) {
-    await removeUrls([main.url, thumb?.url]);
-    throw err;
-  }
-  await removeUrls([slot.url, slot.thumbnail_url]);           // the file it replaced
-  return { url: main.url, thumbnail_url: thumb?.url ?? null };
+  return kind;
 }
 
-async function findSlot(caseId: bigint, target: MediaTarget, id: string): Promise<MediaSlot> {
-  const slot = (await listSlots(caseId)).find((s) => s.target === target && (target === "cover" || s.id === id));
+async function writeLink(tx: Tx, slot: MediaSlot, url: string | null, thumb: string | null, size: { width: number; height: number } | null) {
+  const id = BigInt(slot.id);
+  switch (slot.target) {
+    case "cover":
+      await tx.cases.update({ where: { case_id: id }, data: { cover_image_url: url, updated_at: new Date() } });
+      break;
+    case "person":
+      await tx.persons.update({ where: { person_id: id }, data: { photo_url: url } });
+      break;
+    case "scene":
+      await tx.crime_scenes.update({ where: { scene_id: id }, data: { image_url: url, image_width: size?.width ?? null, image_height: size?.height ?? null } });
+      break;
+    case "evidence":
+      await tx.evidence_items.update({ where: { evidence_id: id }, data: { file_url: url, thumbnail_url: thumb } });
+      break;
+    case "post":
+      await tx.social_posts.update({ where: { post_id: id }, data: { image_url: url } });
+      break;
+  }
+}
+
+async function store(caseId: bigint, target: MediaTarget, id: string, file: UploadFile) {
+  const before = await findSlot(prisma, caseId, target, id);
+  const kind = kindFor(before, file);
+  const media = kind === "image" ? await processImage(file.buffer) : checkVideo(file.buffer, file.originalname);
+  const written: string[] = [];
+  let replaced: (string | null)[];
+  let saved: { url: string; thumbnail_url: string | null };
+  try {
+    const main = await storage.save(media.main, media.mime);
+    written.push(main.url);
+    let thumb: string | null = null;
+    if (media.kind === "image" && target === "evidence") {
+      thumb = (await storage.save(media.thumb, media.mime)).url;
+      written.push(thumb);
+    }
+    saved = { url: main.url, thumbnail_url: thumb };
+    replaced = await withDraftCase(caseId, async (tx) => {
+      const slot = await findSlot(tx, caseId, target, id);          // its file now, under the lock
+      kindFor(slot, file);
+      await writeLink(tx, slot, main.url, thumb, media.kind === "image" ? { width: media.width, height: media.height } : null);
+      return [slot.url, slot.thumbnail_url];
+    }, "Media");
+  } catch (err) {
+    await removeUrls(written);                                       // new keys: nothing else can point to them
+    throw err;
+  }
+  await removeUnreferenced(replaced);
+  return { slot: before, ...saved };
+}
+
+async function findSlot(db: Db, caseId: bigint, target: MediaTarget, id: string): Promise<MediaSlot> {
+  const slot = (await listSlots(caseId, db)).find((s) => s.target === target && (target === "cover" || s.id === id));
   if (!slot) throw new HttpError(404, `No ${target} ${id} in this case`, "SLOT_NOT_FOUND");
   return slot;
 }
 
 // ---------- endpoints ----------
 export async function uploadOne(caseId: bigint, target: MediaTarget, id: string, file: UploadFile) {
-  await draftCase(caseId);
-  const slot = await findSlot(caseId, target, id);
-  return { target, id: slot.id, ...(await store(slot, file)) };
+  await draftOrFail(caseId);
+  const { slot, url, thumbnail_url } = await store(caseId, target, id, file);
+  return { target, id: slot.id, url, thumbnail_url };
 }
 
 export async function removeOne(caseId: bigint, target: MediaTarget, id: string) {
-  await draftCase(caseId);
-  const slot = await findSlot(caseId, target, id);
-  const sid = BigInt(slot.id);
-  switch (target) {
-    case "cover": await prisma.cases.update({ where: { case_id: sid }, data: { cover_image_url: null, updated_at: new Date() } }); break;
-    case "person": await prisma.persons.update({ where: { person_id: sid }, data: { photo_url: null } }); break;
-    case "scene": await prisma.crime_scenes.update({ where: { scene_id: sid }, data: { image_url: null, image_width: null, image_height: null } }); break;
-    case "evidence": await prisma.evidence_items.update({ where: { evidence_id: sid }, data: { file_url: null, thumbnail_url: null } }); break;
-    case "post": await prisma.social_posts.update({ where: { post_id: sid }, data: { image_url: null } }); break;
-  }
-  await removeUrls([slot.url, slot.thumbnail_url]);
+  const removed = await withDraftCase(caseId, async (tx) => {
+    const slot = await findSlot(tx, caseId, target, id);
+    await writeLink(tx, slot, null, null, null);
+    return [slot.url, slot.thumbnail_url];
+  }, "Media");
+  await removeUnreferenced(removed);
 }
 
 export async function uploadBulk(caseId: bigint, files: UploadFile[]) {
-  await draftCase(caseId);
+  await draftOrFail(caseId);
   const slots = await listSlots(caseId);
   const matched: { file: string; target: string }[] = [];
   const unmatched: string[] = [];
@@ -186,8 +208,7 @@ export async function uploadBulk(caseId: bigint, files: UploadFile[]) {
     if (used.has(slot)) { failed.push({ file: file.originalname, reason: "Another file in this upload is for the same slot" }); continue; }
     used.add(slot);
     try {
-      const saved = await store(slot, file);
-      Object.assign(slot, saved);                              // a later replace removes the right file
+      await store(caseId, slot.target, slot.id, file);              // each file: its own transaction under the case lock
       matched.push({ file: file.originalname, target: slot.code ? `${slot.target} ${slot.code}` : slot.target });
     } catch (err) {
       failed.push({ file: file.originalname, reason: err instanceof HttpError ? err.message : "Could not be saved" });
@@ -203,7 +224,7 @@ export function forAdmin<T extends { url: string | null; thumbnail_url: string |
 }
 
 /** every stored file of a case (to delete them with the case) */
-export async function mediaUrlsOf(caseId: bigint): Promise<string[]> {
-  const slots = await listSlots(caseId);
+export async function mediaUrlsOf(caseId: bigint, db: Db = prisma): Promise<string[]> {
+  const slots = await listSlots(caseId, db);
   return slots.flatMap((s) => [s.url, s.thumbnail_url]).filter((u): u is string => !!u);
 }

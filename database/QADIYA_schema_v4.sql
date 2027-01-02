@@ -1,4 +1,7 @@
-====================================================================
+-- ====================================================================
+-- QADIYA database schema v4 (PostgreSQL / Neon)
+-- Run once on an empty database. Later changes come as migrations (v4.x).
+-- ====================================================================
 
 BEGIN;
 
@@ -246,7 +249,7 @@ CREATE TABLE clues (
 
 ALTER TABLE character_knowledge
     ADD CONSTRAINT fk_knowledge_clue
-    FOREIGN KEY (reveal_clue_id) REFERENCES clues(clue_id) ON DELETE SET NULL;
+    FOREIGN KEY (reveal_clue_id) REFERENCES clues(clue_id) ON DELETE CASCADE;   -- v4.10.1: an on_confront fact goes with its clue
 
 -- Hidden rectangles on ANY image (scene / evidence image / social photo).
 -- Replaces "scene_hotspots" and also covers OCR text areas.
@@ -345,7 +348,10 @@ CREATE TABLE interview_messages (
 CREATE TABLE progress_revealed_facts (
     progress_id     BIGINT      NOT NULL REFERENCES case_progress(progress_id) ON DELETE CASCADE,
     knowledge_id    BIGINT      NOT NULL REFERENCES character_knowledge(knowledge_id) ON DELETE CASCADE,
-    message_id      BIGINT      REFERENCES interview_messages(message_id) ON DELETE SET NULL,
+    -- v4.10.2: NO ACTION, checked at COMMIT: a message a revealed fact points to cannot be deleted on its own,
+    -- but goes with its case or player (the whole record is deleted in one transaction)
+    message_id      BIGINT      REFERENCES interview_messages(message_id)
+                                ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
     revealed_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (progress_id, knowledge_id)
 );
@@ -402,7 +408,8 @@ CREATE TABLE findings (
     src_evidence_id     BIGINT REFERENCES evidence_items(evidence_id)   ON DELETE SET NULL,
     src_post_id         BIGINT REFERENCES social_posts(post_id)         ON DELETE SET NULL,
     src_comparison_id   BIGINT REFERENCES lab_comparisons(comparison_id) ON DELETE SET NULL,
-    src_message_id      BIGINT REFERENCES interview_messages(message_id) ON DELETE SET NULL,
+    src_message_id      BIGINT REFERENCES interview_messages(message_id)                         -- v4.10.2
+                               ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
     -- selected rectangle on the source image
     sel_x NUMERIC(6,5), sel_y NUMERIC(6,5), sel_w NUMERIC(6,5), sel_h NUMERIC(6,5),
     -- v4: selection is all-or-nothing and inside the image
@@ -424,7 +431,8 @@ ALTER TABLE lab_comparisons
 
 ALTER TABLE interview_messages
     ADD CONSTRAINT fk_msg_confront_finding
-    FOREIGN KEY (confront_finding_id) REFERENCES findings(evidence_id) ON DELETE SET NULL;
+    FOREIGN KEY (confront_finding_id) REFERENCES findings(evidence_id)
+    ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED;   -- v4.10.2: a confronted finding stays while its message does
 
 -- Investigation Board
 CREATE TABLE board_nodes (

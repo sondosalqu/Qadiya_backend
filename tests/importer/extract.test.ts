@@ -35,7 +35,7 @@ describe("extractCase — QD-001, end to end", () => {
   it("produces a valid extraction that the import gate accepts", () => {
     expect(extractionSchema.safeParse(x).success).toBe(true);
     expect(importReadyExtractionSchema.safeParse(x).success).toBe(true);
-    expect(x.issues).toEqual([]);
+    expect(x.issues.map((i) => [i.code, i.location])).toEqual([["UNKNOWN_PART_C_SECTION", "C1 > 8. Recommendation"]]);   // no reader for it: the admin confirms
     expect(x.unclassified).toEqual([]);
   });
 

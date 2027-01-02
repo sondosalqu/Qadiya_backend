@@ -26,10 +26,7 @@ Things that must be done before they become a problem. Each item says why and wh
   `container_clue_id` for the 14 exhibits of TEST-USB-01 but kept `collected_location` as it was.
   Then: `UPDATE evidence_items e SET collected_location = NULL FROM clues c WHERE c.clue_id = e.container_clue_id
   AND e.collected_location = c.code;` — so `collected_location` only means the place.
-- [ ] **Make two publish warnings errors, once their admin steps exist.** "Every container has a region on a scene"
-  (`CONTAINER_WITHOUT_REGION`) waits for the rectangles step, and "every hidden item has an unlock rule that
-  reveals it" (`HIDDEN_WITHOUT_UNLOCK_RULE`) waits for the rules step. They are warnings now, because as errors
-  no case could be published before those steps are built.
+- [x] The publish check refuses a case with a container nobody can open, or a hidden item no rule reveals.
 
 ## Admin case lifecycle
 
@@ -62,34 +59,52 @@ Things that must be done before they become a problem. Each item says why and wh
   (the Neon branch `test`) and refuses the endpoints of `DATABASE_URL` and `RESTORE_DATABASE_URL`
   (`tests/api/test-database.ts`), and a filter on an id that may be missing goes through a guard (`ours()`).
 
-## Signed file links (protectedFiles) — finish with Maiar
+## Signed file links (protectedFiles)
 
-Ready and tested (`tests/api/file-access.test.ts`): `src/utils/signedFiles.ts` (HMAC links, `FILE_URL_SECRET`),
-`src/middleware/protectedFiles.ts` (a sensitive file only with a valid signature, fails closed), signed links in
-`case-file.service.ts` and the admin media routes. The guard is mounted only by `createApp({ protectFiles: true })`.
-Three changes in Maiar's files are needed before it is turned on (review them with her first):
+**`FILE_URL_SECRET` is required in production.** `src/config/env-schema.ts` refuses to start when
+`NODE_ENV=production` and the key is missing, empty or weak (shorter than 32 characters, equal to `JWT_SECRET`,
+too simple, or a placeholder). The check runs when `config/env.ts` is first imported, before the app is built
+and before `listen`, and its messages name the variable, never a value
+(`tests/unit/env-schema.test.ts`, `tests/unit/env-startup.test.ts`).
+Generate it with `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`, never reuse `JWT_SECRET`.
 
-- [ ] **`storage.service.ts` → `toPublicUrl`**: return `signFileLink(link)` instead of the plain link, so every file link
-  her endpoints send (scene image, device files, pages, findings, enhance) is signed. Until then, turning the guard on
-  would break those images.
-- [ ] **`scene.service.ts` → `inspectPoint`**: when a player opens a device (DEV-/DOC-/BOOK-), record it once in
-  `progress_activity` (`action_type 'open_container'`, `points_delta 0`, `ref_evidence_id` = the device exhibit,
-  `idempotency_key 'open_container:<clue_id>'`). No migration needed.
-- [ ] **`finding.service.ts` → `loadDeviceFileForPlayer`**: also require that row for THIS player's progress
-  (device from `container_clue_id`, or the clue whose code is `collected_location` for the older seeds); otherwise 404.
-  `getPageLines`, the three device finding kinds and enhance all go through it. Keep the `is_hidden_initially` check.
-- [ ] Then: set `FILE_URL_SECRET` in `.env` (random, not `JWT_SECRET`), call `createApp({ protectFiles: true })` in
-  `src/server.ts`, and turn the six `it.todo` device tests in `file-access.test.ts` into real tests.
+With the key set, `src/server.ts` builds `createApp({ protectFiles: fileSigningEnabled() })`, so the guard is on:
+- `src/middleware/protectedFiles.ts` guards `/media` and `/uploads` before `express.static`: a sensitive file
+  (Part B, inside a device, shared with a sensitive row, a player's crop, unknown to the database) only with a
+  valid signature, else 404; a database error fails closed (404).
+- every file link the API sends is signed after its own checks (`toPublicUrl` → `signFileLink`).
+- device files: opening a device is recorded once (`lock.service.ts`, `open_container`), and
+  `loadDeviceFileForPlayer` requires it for THIS player, plus the unlock of a hidden file (404 otherwise).
+- `/api/files/:id` (Maiar's device links) checks its own JWT_SECRET signature (403) and the player's access again.
+Tested in `tests/api/file-access.test.ts` (players A and B, devices, signatures, paths).
+
+Development without the key: allowed, with a warning; signed links are OFF and only Maiar's narrow fallback
+(`middleware/protectFiles.ts`) runs: it 404s guessable (seed-named) files inside a device, and nothing else
+(`tests/api/file-access-unsigned.test.ts`). Never deploy that way.
+
 - Known limit: a signed link works for whoever holds it until it expires (6 hours). `<img>` cannot send a token.
+- Known limit: the guard compares file paths in lower case (the Windows disk is case-insensitive). On a
+  case-sensitive disk (Linux), two files that differ only by case would share one decision; uploads get
+  lower-case UUID names, so keep it that way (and use cloud storage, see "Before the deploy").
+
+## Import Review (signed original, Review changes)
+
+- The preview signs what the reader made (`import-original.service.ts`; key derived from `FILE_URL_SECRET`). Validate and
+  commit compare the edited case with it (`importer/changes.ts`); each change that matters is confirmed on its own, and
+  what can be done about each reading error is in `importer/issue-policy.ts` (an error that is not listed there blocks).
+- **Backend and web go out together.** An older web sends no signed original, so its imports are refused (422 `ORIGINAL_REQUIRED`).
+- **Intended difference: QD-001 now has a warning.** `QD-001_Police_Case_File.docx` has a section "8. Recommendation" in
+  Part C. The reader has no place for it and used to drop it without a word. It is now `UNKNOWN_PART_C_SECTION`
+  (`C1 > 8. Recommendation`): the text is shown and the admin confirms that the case is saved without it. It is a warning,
+  so it does not block, and the rest of the extraction is the same as before (`tests/importer/old-files.test.ts`).
+  The QD-001 already in the database is not touched.
+- Known limit: who confirmed what is not stored (it needs a table, so a migration).
+- Known limit: text typed on the divider pages of Parts A and B is still not reported.
 
 ## Before the hand-in
 
-- [ ] **Hidden files must come from an endpoint that checks access, not from the open `/uploads`.**
-  → being done with signed links, see "Signed file links" above.
-  A file of a hidden item (Part B), or of an exhibit inside a locked device, can be opened by anyone who
-  has its link, because `/uploads` (and `/media`) are served without any check. The seed files have names
-  that can be guessed (`test-usb/page_1.png`). Serve these files through an endpoint that checks the
-  player's unlocks (`progress_unlocks`) before sending the file.
+- [x] **Hidden files must come from an endpoint that checks access, not from the open `/uploads`.**
+  Done with signed links, see "Signed file links" above (the key is required in production).
 
 ## Before the deploy
 
@@ -100,3 +115,42 @@ Three changes in Maiar's files are needed before it is turned on (review them wi
   nothing else has to change. Keep the random UUID names.
 - [ ] **Bulk upload memory.** `POST /media/bulk` keeps the files in memory (up to 60 files, 50 MB each).
   With cloud storage, stream or limit the total size of one request.
+
+## Draft reopen (a saved case, opened again)
+
+- `GET /api/admin/cases` lists the drafts; `/:caseId/case-file` is the saved Case File (Parts A and B) and
+  `/:caseId/solution` is Part C on its own. Read only, admins only, `no-store`. The web page is `#admin-case/<id>/<tab>`.
+- What the import listed as NOT SAVED is not in the database, so it cannot be shown again.
+- The same Word file again: a taken number is refused with the saved case in `existing`; changing the number of a file
+  whose own number is saved must be confirmed; the same title is only a warning.
+- Two admins (Phase B, parts one and two: Points, unlock rules, Characters): `game-rules` sends `points_version` and a `version` with every
+  rule; `PUT /points` and `PUT`/`DELETE /unlock-rules/:ruleId` need it in `If-Match` (428 without it, 409 `DRAFT_CHANGED`
+  with `current` when it is old). `draft-version.service.ts` has the shared functions. The backend and the web page go out
+  together: an older page gets 428. Media, regions and publish do not check versions yet.
+- Characters: `knowledge` sends every person with `sheet_version` (personality, way of speaking, facts) and `look_version`
+  (voice, 3D look). `PUT /persons/:personId/knowledge` saves one of the two parts and needs its version; a body with both
+  parts is 422. The page merges facts by `knowledge_id` only, never by their text (`Qadiya_web/src/state/sheetMerge.ts`).
+- **Regions are not protected when two admins edit the same case.** `saveRegions` replaces the whole list of one image,
+  without `withDraftCase` and without a version. It needs a change in `admin-regions.service.ts` and
+  `AdminRegionsPage.tsx` (Mayar). "Last saved" in the list does not move with regions for the same reason.
+- `RegionsTab.tsx` knows about unsaved regions from the editor's own "Save regions" button (a web test checks its form).
+  When the editor can report it (e.g. an `onDirtyChange` prop), use that instead.
+
+## Final conclusion (FINAL RECKONING)
+
+- [x] The Forensic Lab counts in the score: a clue only a comparison gives is "missed" when it was not collected, and a
+  comparison saved as a finding is evidence (`tests/api/conclusion.test.ts`).
+- [x] The admin sets the Lab pairs in the case page ("Lab Comparisons"), draws regions on post pictures too, and the publish
+  check tests both (`tests/api/lab-setup.test.ts`). Nothing has to be written in the database by hand.
+- [ ] **Lab before/after, for Mayar to decide:** a player who compares two whole frames sees the change but gets no clue when
+  the region is small: `hits()` in `lab.service.ts` wants the player's box to overlap the region by `min_overlap` (0.30).
+  Until then, draw the region of B large, or lower "Match needed" before publishing.
+- [x] Text of `digital` evidence is read when its file is a picture; a data file still answers `NOT_READABLE`.
+- [ ] **People whose sex the case does not say get a neutral automatic choice (a man).** The import review and the Characters
+  page name them and ask. A case published before this cannot change any more, so its people stay as they are.
+- [x] Real interview, confrontation and the 25 lines of one finale were answered by Gemini on 2027-01-01 (test branch).
+- [ ] **Gemini answers 503 at busy times** (seen once in that run). The player loses no points and can ask again; one automatic retry in
+  `gemini.service.ts` would hide most of them. For Mayar to decide.
+- [ ] **Check the voice model before 2027-01-30:** the preview model in `GEMINI_TTS_MODEL` is announced to stop then.
+- **QD-001 on the test branch has no solution** (`CASE_HAS_NO_SOLUTION`): it was saved as published on 2026-10-23, before
+  the import API (2026-11-05) and the publish checks (2026-12-04, v4.9 and v4.10). A new case cannot get there.

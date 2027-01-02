@@ -1,10 +1,13 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
-import { readFileSync, existsSync, readdirSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import request from "supertest";
 import sharp from "sharp";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
+import { publishFixtures, purgeTestCases } from "./fixtures.js";
+import { commitConfirmed } from "./import-helpers.js";
+import { signOriginal } from "../../src/services/import-original.service.js";
 import { signToken } from "../../src/utils/jwt.js";
 import { extractCase } from "../../src/importer/extract.js";
 import { storage, uploadDir } from "../../src/services/storage.service.js";
@@ -49,7 +52,7 @@ beforeAll(async () => {
   // QD-001 has scenes, image/video evidence and posts
   const x = await extractCase(readFileSync("tests/importer/fixtures/QD-001_Police_Case_File.docx"));
   const extraction = { ...x, case: { ...x.case, case_number: `TEST-MED-${RUN}` } };
-  const r = await request(app).post("/api/admin/cases/import/commit").set(auth(admin)).send({ extraction });
+  const r = await commitConfirmed(app, admin, signOriginal(x, userId), extraction);
   expect(r.status).toBe(201);
   caseId = r.body.caseId;
 }, 120_000);
@@ -58,8 +61,9 @@ afterAll(async () => {
   if (caseId) {
     const left = (await prisma.cases.count({ where: { case_id: BigInt(caseId) } })) > 0;
     if (left) await request(app).delete(`/api/admin/cases/${caseId}`).set(auth(admin));      // also removes its files
-    await prisma.cases.deleteMany({ where: { case_number: `TEST-MED-${RUN}` } });
+    await purgeTestCases({ numbers: [`TEST-MED-${RUN}`] });
   }
+  await purgeTestCases({ numbers: [`TEST-MED-P-${RUN}`] });
   if (userId) await prisma.users.delete({ where: { user_id: userId } });
 }, 60_000);
 
@@ -162,35 +166,63 @@ describe("limits and failures", () => {
   });
 
   it("if the database update fails after the file is saved, the file is removed (nothing orphaned in uploads/)", T, async () => {
+    // Only the files of THIS request are checked (other test files upload to the same folder at the same
+    // time): every storage.save of the request goes through the spy, which records the key it wrote.
     const e = (await slots()).find((x) => x.expected === "E-10.jpg")!;
-    const before = new Set(readdirSync(uploadDir));
-    const spy = vi.spyOn(prisma.evidence_items, "update").mockRejectedValueOnce(new Error("database is down"));
+    const realSave = storage.save.bind(storage);
+    const written: string[] = [];
+    const onDisk: boolean[] = [];
+    const save = vi.spyOn(storage, "save").mockImplementation(async (buffer, mime) => {   // really written
+      const saved = await realSave(buffer, mime);
+      written.push(saved.key);
+      onDisk.push(existsSync(path.join(uploadDir, saved.key)));
+      return saved;
+    });
+    // the write runs in withDraftCase's transaction (under the case lock): that transaction fails
+    const tx = vi.spyOn(prisma, "$transaction").mockRejectedValueOnce(new Error("database is down"));
+    let txCalls = 0;
     try {
       const r = await request(app).put(`/api/admin/cases/${caseId}/media/evidence/${e.id}`).set(auth(admin)).attach("file", bigJpeg, "E-10.jpg");
       expect(r.status).toBe(500);
-      expect(spy).toHaveBeenCalledTimes(1);
+      txCalls = tx.mock.calls.length;                                              // read before restore (it clears the record)
     } finally {
-      spy.mockRestore();
+      tx.mockRestore();
+      save.mockRestore();
     }
-    expect(readdirSync(uploadDir).filter((f) => !before.has(f))).toEqual([]);     // the image and its thumbnail are gone
+    expect(txCalls).toBe(1);
+    expect(written).toHaveLength(2);                                               // the image and its thumbnail …
+    expect(onDisk).toEqual([true, true]);                                          // … were really on disk …
+    for (const key of written) expect(existsSync(path.join(uploadDir, key)), key).toBe(false);   // … and are gone now
     expect((await prisma.evidence_items.findUniqueOrThrow({ where: { evidence_id: BigInt(e.id) } })).file_url).toBeNull();
   });
 
   it("if saving the thumbnail fails after the main image was saved, the main image is removed too", T, async () => {
+    // Only the files of THIS request are checked (other test files upload to the same folder at the same
+    // time): every storage.save of the request goes through the spy, which records the key it wrote.
     const e = (await slots()).find((x) => x.expected === "E-10.jpg")!;
-    const before = new Set(readdirSync(uploadDir));
     const realSave = storage.save.bind(storage);
+    const written: string[] = [];
+    let mainWasOnDisk = false;
     const spy = vi.spyOn(storage, "save")
-      .mockImplementationOnce((buffer, mime) => realSave(buffer, mime))            // the main image: really written
-      .mockImplementationOnce(() => Promise.reject(new Error("disk is full")));    // the thumbnail: fails
+      .mockImplementationOnce(async (buffer, mime) => {                            // the main image: really written
+        const saved = await realSave(buffer, mime);
+        written.push(saved.key);
+        mainWasOnDisk = existsSync(path.join(uploadDir, saved.key));
+        return saved;
+      })
+      .mockImplementationOnce(() => Promise.reject(new Error("disk is full")));    // the thumbnail: fails, writes nothing
+    let calls = 0;
     try {
       const r = await request(app).put(`/api/admin/cases/${caseId}/media/evidence/${e.id}`).set(auth(admin)).attach("file", bigJpeg, "E-10.jpg");
       expect(r.status).toBe(500);
-      expect(spy).toHaveBeenCalledTimes(2);
+      calls = spy.mock.calls.length;                                               // read before restore (it clears the record)
     } finally {
       spy.mockRestore();
     }
-    expect(readdirSync(uploadDir).filter((f) => !before.has(f))).toEqual([]);
+    expect(calls).toBe(2);                                                         // main image, then the thumbnail: nothing else was stored
+    expect(written).toHaveLength(1);
+    expect(mainWasOnDisk).toBe(true);                                              // the main image really existed on disk …
+    for (const key of written) expect(existsSync(path.join(uploadDir, key)), key).toBe(false);   // … and is gone now
     expect((await prisma.evidence_items.findUniqueOrThrow({ where: { evidence_id: BigInt(e.id) } })).file_url).toBeNull();
   });
 });
@@ -228,14 +260,23 @@ describe("rules", () => {
     expect((await request(app).delete(`/api/admin/cases/${caseId}/media/evidence/${e.id}`).set(auth(player))).status).toBe(403);
   });
 
-  it("media can only change while the case is a draft", T, async () => {
-    await prisma.cases.update({ where: { case_id: BigInt(caseId) }, data: { publish_status: "published" } });
-    try {
-      const r = await request(app).put(`/api/admin/cases/${caseId}/media/cover/${caseId}`).set(auth(admin)).attach("file", bigJpeg, "cover.jpg");
+  it("media can only change while the case is a draft (and a refused upload leaves no file behind)", T, async () => {
+    // a published case of its own: a published case never goes back to draft (v4.9)
+    const pub = (await prisma.cases.create({
+      data: { case_number: `TEST-MED-P-${RUN}`, title: "Published", case_type: "theft", created_by: userId! }, select: { case_id: true },
+    })).case_id;
+    await publishFixtures(pub);
+    const save = vi.spyOn(storage, "save");
+    for (const r of [
+      await request(app).put(`/api/admin/cases/${pub}/media/cover/${pub}`).set(auth(admin)).attach("file", bigJpeg, "cover.jpg"),
+      await request(app).post(`/api/admin/cases/${pub}/media/bulk`).set(auth(admin)).attach("files", bigJpeg, "cover.jpg"),
+      await request(app).delete(`/api/admin/cases/${pub}/media/cover/${pub}`).set(auth(admin)),
+    ]) {
       expect(r.status).toBe(409);
-    } finally {
-      await prisma.cases.update({ where: { case_id: BigInt(caseId) }, data: { publish_status: "draft" } });
+      expect(r.body.error.code).toBe("NOT_A_DRAFT");
     }
+    expect(save.mock.calls.length).toBe(0);                                  // refused before processing
+    save.mockRestore();
   });
 
   it("deleting the draft also deletes its files", T, async () => {

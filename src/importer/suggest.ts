@@ -29,7 +29,7 @@ export interface Suggestions {
 //   "I did not go out", "I never came back", "... and did not return", "I left at 20:00", "I was at home"
 const ALIBI = /\b(i (?:did not|didn't|never) (?:go|went|leave|left|come|came|return|returned)\b|(?:did not|didn't|never) (?:return|returned|come back|came back|go back|went back)\b|i left (?:at|around|about) (?:\d|ten|nine|eight|seven|six|five|eleven|twelve|midnight|noon)|never left|was at home|stayed at (?:home|the)|all (?:night|evening)|whole (?:night|evening)|the whole time|did not go out|didn't go out)/i;
 const MOVE = /\b(enter|enters|entered|open|opens|opened|leave|leaves|left|park|parks|parked|arrive|arrives|arrived|walk|walks|walked|strike|strikes|struck|lock|locks|locked|drive|drives|drove|go|goes|went|run|runs|ran|return|returns|returned|come|comes|came|climb|climbs|climbed)\b/i;
-const MATCH = /\b(correspond|corresponds|match|matches|matching|same|identical|similar)\b/i;
+export const MATCH = /\b(correspond|corresponds|match|matches|matching|same|identical|similar)\b/i;
 
 // one sentence per claim; in Q/A only the answers count
 function claims(s: StatementOut): string[] {

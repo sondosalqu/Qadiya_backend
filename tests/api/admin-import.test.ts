@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import request from "supertest";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
+import { makeCaseReachable, purgeTestCases } from "./fixtures.js";
+import { commitConfirmed } from "./import-helpers.js";
 import { signToken } from "../../src/utils/jwt.js";
 
 /* The admin import API, against the real database.
@@ -20,13 +22,14 @@ const T = { timeout: 90_000 };
 let userId: bigint;
 let admin: string;
 let player: string;
+let original001: any;                      // … and its signed original
 let extraction001: any;                    // QD-001 as read by preview, with a test case number
 
 const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
 const preview = (buf: Buffer, name: string, token = admin) =>
   request(app).post("/api/admin/cases/import/preview").set(auth(token)).attach("file", buf, name);
 const commit = (extraction: unknown) =>
-  request(app).post("/api/admin/cases/import/commit").set(auth(admin)).send({ extraction });
+  commitConfirmed(app, admin, original001, extraction);
 
 beforeAll(async () => {
   const u = await prisma.users.create({
@@ -40,7 +43,7 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(async () => {
-  await prisma.cases.deleteMany({ where: { case_number: { startsWith: PREFIX } } });
+  await purgeTestCases({ prefix: PREFIX });
   if (userId) await prisma.users.delete({ where: { user_id: userId } });
 }, 60_000);
 
@@ -57,6 +60,7 @@ describe("POST /import/preview", () => {
     expect(r.status).toBe(200);
     const errors = r.body.problems.filter((p: any) => p.level === "error");
     expect(errors).toEqual([expect.objectContaining({ code: "CASE_NUMBER_EXISTS", path: "case.case_number" })]);
+    original001 = r.body.original;
     extraction001 = { ...r.body.extraction, case: { ...r.body.extraction.case, case_number: `${PREFIX}-A` } };
   });
 
@@ -88,14 +92,14 @@ describe("POST /import/validate", () => {
     const x = structuredClone(extraction001);
     const speaker = x.statements[0].person;
     x.persons = x.persons.filter((p: any) => p.key !== speaker);
-    const r = await request(app).post("/api/admin/cases/import/validate").set(auth(admin)).send({ extraction: x });
+    const r = await request(app).post("/api/admin/cases/import/validate").set(auth(admin)).send({ original: original001, extraction: x });
     expect(r.status).toBe(200);
     expect(r.body.ready).toBe(false);
     expect(r.body.problems).toContainEqual(expect.objectContaining({ level: "error", code: "SCHEMA", path: "statements.0.person" }));
   });
 
   it("the edited QD-001 with a new number is ready", T, async () => {
-    const r = await request(app).post("/api/admin/cases/import/validate").set(auth(admin)).send({ extraction: extraction001 });
+    const r = await request(app).post("/api/admin/cases/import/validate").set(auth(admin)).send({ original: original001, extraction: extraction001 });
     expect(r.body.ready).toBe(true);
   });
 });
@@ -161,8 +165,13 @@ describe("POST /import/commit → publish", () => {
     await prisma.evidence_items.updateMany({
       where: { case_id: BigInt(caseId), media_type: { in: ["image", "video"] } }, data: { file_url: "https://example.test/evidence.bin" },
     });
+    // 3.5: every Part B item needs a rule the player can reach, every critical clue a region
+    const refused = await request(app).post(`/api/admin/cases/${caseId}/publish`).set(auth(admin));
+    expect(refused.status).toBe(422);
+    expect(refused.body.details.map((d: any) => d.code)).toContain("HIDDEN_WITHOUT_UNLOCK_RULE");
+    await makeCaseReachable(BigInt(caseId));
     const r = await request(app).post(`/api/admin/cases/${caseId}/publish`).set(auth(admin));
-    expect(r.status).toBe(200);
+    expect(r.status, JSON.stringify(r.body).slice(0, 600)).toBe(200);
 
     const list = await request(app).get("/api/cases").set(auth(player));
     expect(list.body.cases.map((c: any) => String(c.case_id))).toContain(caseId);

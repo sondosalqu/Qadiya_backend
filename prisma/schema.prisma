@@ -162,7 +162,7 @@ model character_knowledge {
   reveal_clue_id          BigInt?
   is_truthful             Boolean                   @default(true)
   persons                 persons                   @relation(fields: [person_id], references: [person_id], onDelete: Cascade, onUpdate: NoAction)
-  clues                   clues?                    @relation(fields: [reveal_clue_id], references: [clue_id], onUpdate: NoAction, map: "fk_knowledge_clue")
+  clues                   clues?                    @relation(fields: [reveal_clue_id], references: [clue_id], onDelete: Cascade, onUpdate: NoAction, map: "fk_knowledge_clue") // v4.10.1: an on_confront fact goes with its clue (SET NULL would break its CHECK)
   progress_revealed_facts progress_revealed_facts[]
 }
 
@@ -345,7 +345,7 @@ model findings {
   case_progress                                                       case_progress         @relation(fields: [progress_id], references: [progress_id], onDelete: Cascade, onUpdate: NoAction)
   lab_comparisons_findings_src_comparison_idTolab_comparisons         lab_comparisons?      @relation("findings_src_comparison_idTolab_comparisons", fields: [src_comparison_id], references: [comparison_id], onUpdate: NoAction)
   evidence_items_findings_src_evidence_idToevidence_items             evidence_items?       @relation("findings_src_evidence_idToevidence_items", fields: [src_evidence_id], references: [evidence_id], onUpdate: NoAction)
-  interview_messages_findings_src_message_idTointerview_messages      interview_messages?   @relation("findings_src_message_idTointerview_messages", fields: [src_message_id], references: [message_id], onUpdate: NoAction)
+  interview_messages_findings_src_message_idTointerview_messages      interview_messages?   @relation("findings_src_message_idTointerview_messages", fields: [src_message_id], references: [message_id], onDelete: NoAction, onUpdate: NoAction) // v4.10.2: DEFERRABLE INITIALLY DEFERRED (checked at COMMIT) is set only by database/QADIYA_migration_v4.10.2.sql; Prisma cannot express it
   social_posts                                                        social_posts?         @relation(fields: [src_post_id], references: [post_id], onUpdate: NoAction)
   crime_scenes                                                        crime_scenes?         @relation(fields: [src_scene_id], references: [scene_id], onUpdate: NoAction)
   interview_messages_interview_messages_confront_finding_idTofindings interview_messages[]  @relation("interview_messages_confront_finding_idTofindings")
@@ -396,9 +396,10 @@ model interview_messages {
   message_type                                              String                    @default("normal") @db.VarChar(15)
   message_text                                              String
   confront_finding_id                                       BigInt?
+  mood                                                      String?                   @db.VarChar(12) // v4.11: CHECK NULL or calm|nervous|angry|defensive|sad|confessing (a person's reply)
   created_at                                                DateTime                  @default(now()) @db.Timestamptz(6)
   findings_findings_src_message_idTointerview_messages      findings[]                @relation("findings_src_message_idTointerview_messages")
-  findings_interview_messages_confront_finding_idTofindings findings?                 @relation("interview_messages_confront_finding_idTofindings", fields: [confront_finding_id], references: [evidence_id], onUpdate: NoAction, map: "fk_msg_confront_finding")
+  findings_interview_messages_confront_finding_idTofindings findings?                 @relation("interview_messages_confront_finding_idTofindings", fields: [confront_finding_id], references: [evidence_id], onDelete: NoAction, onUpdate: NoAction, map: "fk_msg_confront_finding") // v4.10.2: DEFERRABLE INITIALLY DEFERRED (checked at COMMIT) is set only by database/QADIYA_migration_v4.10.2.sql; Prisma cannot express it
   interview_sessions                                        interview_sessions        @relation(fields: [session_id], references: [session_id], onDelete: Cascade, onUpdate: NoAction)
   progress_revealed_facts                                   progress_revealed_facts[]
   timeline_events                                           timeline_events[]
@@ -525,6 +526,8 @@ model persons {
   is_hidden_initially                                                   Boolean                  @default(false)
   display_order                                                         Int                      @default(0)
   code                                                                  String?                  @db.VarChar(20)
+  voice_name                                                            String?                  @db.VarChar(30) // v4.11: a Gemini voice name; NULL = the default voice
+  appearance                                                            Json?                    // v4.11: the 3D look (Character3D); CHECK: NULL or a JSON object
   board_nodes                                                           board_nodes[]
   cases_cases_victim_person_idTopersons                                 cases[]                  @relation("cases_victim_person_idTopersons")
   character_knowledge                                                   character_knowledge[]
@@ -616,7 +619,7 @@ model progress_revealed_facts {
   message_id          BigInt?
   revealed_at         DateTime            @default(now()) @db.Timestamptz(6)
   character_knowledge character_knowledge @relation(fields: [knowledge_id], references: [knowledge_id], onDelete: Cascade, onUpdate: NoAction)
-  interview_messages  interview_messages? @relation(fields: [message_id], references: [message_id], onUpdate: NoAction)
+  interview_messages  interview_messages? @relation(fields: [message_id], references: [message_id], onDelete: NoAction, onUpdate: NoAction) // v4.10.2: DEFERRABLE INITIALLY DEFERRED (checked at COMMIT) is set only by database/QADIYA_migration_v4.10.2.sql; Prisma cannot express it
   case_progress       case_progress       @relation(fields: [progress_id], references: [progress_id], onDelete: Cascade, onUpdate: NoAction)
 
   @@id([progress_id, knowledge_id])

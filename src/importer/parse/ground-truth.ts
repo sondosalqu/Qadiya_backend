@@ -1,7 +1,7 @@
 import type { Block } from "../read-docx.js";
 import type { DocSection, SplitIssue, SplitResult, SubSection } from "../split.js";
 import { FINAL_REPORT_SECTIONS } from "../split.js";
-import { findTable, cellOf, listRows } from "../util/fields.js";
+import { findTable, cellOf, listRows, writtenOf, withoutHeader } from "../util/fields.js";
 import { codesIn } from "../util/codes.js";
 import { parseTime } from "../util/dates.js";
 import type { NameResolver } from "../util/names.js";
@@ -74,8 +74,12 @@ export function parseGroundTruth(split: SplitResult, known: KnownItems): GroundT
   const report = split.documents.find((d) => d.part === "C" && d.kind === "final_report");
   if (!report) return { ground_truth: null, clue_candidates: [], issues };      // the splitter already reported it
   const where = (s: string) => `${report.no ?? "C"} > ${s}`;
-  const err = (code: string, message: string, s: string) => issues.push({ level: "error", code, message, location: where(s) });
-  const warn = (code: string, message: string, s: string) => issues.push({ level: "warning", code, message, location: where(s) });
+  // `original` = the whole line or row, when all or part of it does not reach the ground truth
+  const add = (level: SplitIssue["level"]) => (code: string, message: string, s: string, original?: string) => {
+    if (original && issues.some((i) => i.code === code && i.message === message && i.location === where(s) && i.original === original)) return;
+    issues.push({ level, code, message, location: where(s), ...(original ? { original } : {}) });
+  };
+  const err = add("error"), warn = add("warning");
 
   // ---------- find each section by its title (with synonyms) ----------
   const find = (words: string[], except: string[] = []): SubSection | undefined =>
@@ -93,24 +97,24 @@ export function parseGroundTruth(split: SplitResult, known: KnownItems): GroundT
   const sRelations = find(synonyms("Established Relationships"));
 
   // ---------- references: "E-13 and E-21", "Statement S03", "Post by Laila Haddad (22:40)" ----------
-  function refsIn(text: string, s: string): ItemRef[] {
+  function refsIn(text: string, s: string, written: string): ItemRef[] {
     const out: ItemRef[] = [];
     const add = (r: ItemRef) => { if (!out.some((x) => x.kind === r.kind && x.key === r.key)) out.push(r); };
     for (const code of codesIn(text)) {                              // "E-13", "E13", "Exhibit 13", "Exhibits 4 and 5"
       if (known.evidence.has(code)) add({ kind: "evidence", key: code });
-      else err("UNKNOWN_EVIDENCE_IN_SOLUTION", `The solution refers to ${code}, which does not exist.`, s);
+      else err("UNKNOWN_EVIDENCE_IN_SOLUTION", `The solution refers to ${code}, which does not exist.`, s, written);
     }
     for (const m of text.matchAll(new RegExp(String.raw`\b[Ss]tatement of\s+(${NAME})`, "g"))) {   // "Statement of Fares Odeh", "... of Dr. Clara Mercer"
       const who = known.resolver.resolve(m[1]);
       const own = (known.statementOwners ?? []).filter((x) => x.person === who.key);
-      if (!who.key || !own.length) { err("UNKNOWN_STATEMENT_IN_SOLUTION", `The solution refers to "${m[0]}", which matches no statement.`, s); continue; }
-      if (own.length > 1) warn("AMBIGUOUS_STATEMENT_REF", `"${m[0]}" could mean ${own.map((x) => x.key).join(" or ")}; ${own[0].key} was used. Write the statement number to be exact.`, s);
+      if (!who.key || !own.length) { err("UNKNOWN_STATEMENT_IN_SOLUTION", `The solution refers to "${m[0]}", which matches no statement.`, s, written); continue; }
+      if (own.length > 1) warn("AMBIGUOUS_STATEMENT_REF", `"${m[0]}" could mean ${own.map((x) => x.key).join(" or ")}; ${own[0].key} was used. Write the statement number to be exact.`, s, written);
       add({ kind: "statement", key: own[0].key });
     }
     for (const m of text.matchAll(/\b(?:statement\s+)?(S\d{2,})\b/gi)) {
       const key = m[1].toUpperCase();
       if (known.statements.has(key)) add({ kind: "statement", key });
-      else err("UNKNOWN_STATEMENT_IN_SOLUTION", `The solution refers to statement ${key}, which does not exist.`, s);
+      else err("UNKNOWN_STATEMENT_IN_SOLUTION", `The solution refers to statement ${key}, which does not exist.`, s, written);
     }
     for (const m of text.matchAll(new RegExp(String.raw`\b[Pp]ost by\s+(${NAME})\s*(?:\(([^)]*)\))?`, "g"))) {
       const who = known.resolver.resolve(m[1]);
@@ -123,7 +127,7 @@ export function parseGroundTruth(split: SplitResult, known: KnownItems): GroundT
         return hint.includes(hhmm) || (hint.includes(MONTHS[mo - 1]) && hint.includes(String(d)));
       });
       if (pick) add({ kind: "post", key: pick.key });
-      else err("UNKNOWN_POST_IN_SOLUTION", `The solution refers to "${m[0]}", which matches no post.`, s);
+      else err("UNKNOWN_POST_IN_SOLUTION", `The solution refers to "${m[0]}", which matches no post.`, s, written);
     }
     return out;
   }
@@ -133,8 +137,8 @@ export function parseGroundTruth(split: SplitResult, known: KnownItems): GroundT
   const explanationOf = (t: string) => t.replace(/^([^—–]*?)\s+[—–-]\s+/, "").trim() || t;
   const proofList = (s: SubSection | undefined, label: string) => items(s).map((t) => {
     const lead = /^(.*?)\s+[—–]\s+/.exec(t)?.[1] ?? t;               // refs are named before the dash
-    const refs = refsIn(lead, label);
-    if (!refs.length) warn("PROOF_WITHOUT_REFERENCE", `"${t.slice(0, 60)}…" names no exhibit, statement or post.`, label);
+    const refs = refsIn(lead, label, t);
+    if (!refs.length) warn("PROOF_WITHOUT_REFERENCE", `"${t.slice(0, 60)}…" names no exhibit, statement or post, so it is not used.`, label, t);
     return { refs, explanation: explanationOf(t) };
   }).filter((x) => x.refs.length);
 
@@ -153,8 +157,10 @@ export function parseGroundTruth(split: SplitResult, known: KnownItems): GroundT
     ? charged.rows.map((r) => ({ name: cellOf(r, charged.col.person) ?? "", charge: cellOf(r, charged.col.charge) ?? "", role: cellOf(r, charged.col.role) ?? "" }))
     : items(sCharged).map((t) => { const [name, ...rest] = t.split(/\s+[—–-]\s+|\s+is charged\s+/); return { name, charge: rest.join(" — "), role: "" }; });
   for (const c of chargedRows) {
+    const written = [c.name, c.charge, c.role].filter(Boolean).join(" | ");
+    if (!written) continue;                                          // an empty row
     const r = known.resolver.resolve(c.name);
-    if (!r.key || r.confidence < 0.9) { err("UNKNOWN_CULPRIT", `The charged person "${c.name}" is not a known person.`, "Persons Charged"); continue; }
+    if (!r.key || r.confidence < 0.9) { err("UNKNOWN_CULPRIT", `The charged person "${c.name}" is not a known person.`, "Persons Charged", written); continue; }
     const role = c.role || (/accomplice/i.test(c.charge) ? "Accomplice" : "Murderer");
     culprits.push({ person: r.key, role, charge: c.charge });
   }
@@ -171,17 +177,18 @@ export function parseGroundTruth(split: SplitResult, known: KnownItems): GroundT
   const elimRows = elim ? elim.rows : listRows(sEliminated?.blocks ?? [], 2).map(({ cells }) => [cells[0], cells.slice(1).join(" — "), cells.slice(1).join(" ")]);
   const ec = elim ? elim.col : { person: 0, reason: 1, by: 2 };
   for (const row of elimRows) {
+    if (!row.some((c) => /[\p{L}\p{N}]/u.test(c))) continue;         // an empty row
     const name = cellOf(row, ec.person) ?? "";
     const r = known.resolver.resolve(name);
-    if (!r.key || r.confidence < 0.9) { warn("UNKNOWN_ELIMINATED", `"${name}" is not a known person.`, "Persons Eliminated"); continue; }
+    if (!r.key || r.confidence < 0.9) { warn("UNKNOWN_ELIMINATED", `"${name}" is not a known person.`, "Persons Eliminated", row.join(" | ")); continue; }
     if (culprits.some((c) => c.person === r.key))
       err("CHARGED_AND_ELIMINATED", `${name} is both charged and eliminated.`, "Persons Eliminated");
-    eliminated.push({ person: r.key, reason: cellOf(row, ec.reason) ?? "", established_by: refsIn(cellOf(row, ec.by) ?? "", "Persons Eliminated") });
+    eliminated.push({ person: r.key, reason: cellOf(row, ec.reason) ?? "", established_by: refsIn(cellOf(row, ec.by) ?? "", "Persons Eliminated", row.join(" | ")) });
   }
 
   // ---------- 4. not connected (red herrings) ----------
   const not_connected = items(sNotConnected).map((t) => {
-    const refs = refsIn(/^(.*?)\s+[—–]\s+/.exec(t)?.[1] ?? "", "Evidence Not Connected");
+    const refs = refsIn(/^(.*?)\s+[—–]\s+/.exec(t)?.[1] ?? "", "Evidence Not Connected", t);
     return { ref: refs[0] ?? null, text: t };
   });
 
@@ -199,13 +206,16 @@ export function parseGroundTruth(split: SplitResult, known: KnownItems): GroundT
   const tc = tl ? tl.col : { seq: 0, time: 1, event: 2, by: 3 };
   if (!tlRows.length) err("NO_TIMELINE_TABLE", "The Reconstruction of Events needs a table (Time | Event | Established By) or lines such as \"22:40 — event — E-04\".", "Reconstruction of Events");
   tlRows.forEach((row, n) => {
+    if (!row.some((c) => /[\p{L}\p{N}]/u.test(c))) return;           // an empty row
+    const written = row.filter(Boolean).join(" | ");
     const t = parseTime(cellOf(row, tc.time) ?? "");
     const event = cellOf(row, tc.event) ?? "";
-    const refs = refsIn(cellOf(row, tc.by) ?? "", "Reconstruction of Events");
-    if (!t) { err("BAD_TIMELINE_TIME", `Event "${event}" has no readable time.`, "Reconstruction of Events"); return; }
-    if (!refs.length) { err("TIMELINE_WITHOUT_PROOF", `Event "${event}" has no proof (exhibit, statement or post).`, "Reconstruction of Events"); return; }
-    if (refs.length > 1) warn("TIMELINE_SEVERAL_PROOFS", `Event "${event}" names several proofs; the first one (${refs[0].key}) is used.`, "Reconstruction of Events");
-    const seq = Number(cellOf(row, tc.seq)) || n + 1;
+    const refs = refsIn(cellOf(row, tc.by) ?? "", "Reconstruction of Events", written);
+    if (!t) { err("BAD_TIMELINE_TIME", `Event "${event}" has no readable time.`, "Reconstruction of Events", written); return; }
+    if (!refs.length) { err("TIMELINE_WITHOUT_PROOF", `Event "${event}" has no proof (exhibit, statement or post).`, "Reconstruction of Events", written); return; }
+    if (refs.length > 1) warn("TIMELINE_SEVERAL_PROOFS", `Event "${event}" names several proofs; the first one (${refs[0].key}) is used.`, "Reconstruction of Events", written);
+    const given = Number(cellOf(row, tc.seq));
+    const seq = Number.isInteger(given) && given > 0 ? given : n + 1;
     timeline.push({ seq, time: `${String(t.h).padStart(2, "0")}:${String(t.mi).padStart(2, "0")}`, event, established_by: refs[0] });
   });
   if (tlRows.length && !timeline.length) err("EMPTY_TIMELINE", "The true timeline has no usable event.", "Reconstruction of Events");
@@ -230,7 +240,7 @@ export function parseGroundTruth(split: SplitResult, known: KnownItems): GroundT
       const r = known.resolver.resolve(words.slice(0, n).join(" "));
       if (r.key && r.confidence >= 0.9) { from = r.key; used = n; }
     }
-    if (!from) { warn("UNREADABLE_RELATIONSHIP", `"${t}" does not start with a known person.`, "Established Relationships"); continue; }
+    if (!from) { warn("UNREADABLE_RELATIONSHIP", `"${t}" does not start with a known person.`, "Established Relationships", t); continue; }
     const rest = words.slice(used);
     let to: GroundTruthOut["relationships"][number]["to"] | null = null, verb = "";
     for (let n = Math.min(4, rest.length - 1); n >= 1 && !to; n--) {
@@ -238,13 +248,46 @@ export function parseGroundTruth(split: SplitResult, known: KnownItems): GroundT
       if (r.key && r.confidence >= 0.9) { to = { kind: "person", key: r.key }; verb = rest.slice(0, rest.length - n).join(" "); }
     }
     if (!to) { verb = rest[0] ?? ""; to = { kind: "object", name: rest.slice(1).join(" ") }; }
+    if (to.kind === "object" && !to.name) { warn("UNREADABLE_RELATIONSHIP", `"${t}" does not say whom or what it is about.`, "Established Relationships", t); continue; }
     if (evidence && !known.evidence.has(evidence))
-      err("UNKNOWN_EVIDENCE_IN_SOLUTION", `The solution refers to ${evidence}, which does not exist.`, "Established Relationships");
+      err("UNKNOWN_EVIDENCE_IN_SOLUTION", `The solution refers to ${evidence}, which does not exist.`, "Established Relationships", t);
     relationships.push({ from, verb: verb.toLowerCase(), to, evidence: evidence && known.evidence.has(evidence) ? evidence : null });
   }
 
   const ground_truth: GroundTruthOut = { narrative, culprits, eliminated, not_connected, timeline,
                                          principal_evidence, corroborating_evidence, relationships };
+
+  // ---------- whatever else Part C says ----------
+  // (warnings, because the case may be complete without it; but the admin has to confirm each one, see issue-policy)
+  // nothing of the solution disappears in silence: a section with an unknown title (or a second one with the same
+  // title), text inside a known section that its reader does not use, and any other document of Part C
+  const lost = (code: string, message: string, s: string, original: string) => { if (/[\p{L}\p{N}]/u.test(original)) warn(code, message, s, original); };
+  const isTable = (b: Block) => b.kind === "table";
+  const unused = (s: SubSection | undefined, used: (b: Block) => boolean) => {
+    if (s) lost("SOLUTION_TEXT_NOT_READ", `Part of "${s.title}" is not in the form this section needs, so it is not read.`, s.title, writtenOf(s.blocks.filter((b) => !used(b))));
+  };
+  const onlyText = (b: Block) => b.kind === "paragraph";
+  for (const s of [sSummary, sNotConnected, sPrincipal ?? sSupporting, sRelations]) unused(s, onlyText);
+  if (sPrincipal) { unused(sCorroborating, onlyText); if (sSupporting && sSupporting !== sPrincipal) unused(sSupporting, () => false); }
+  unused(sCharged, (b) => (charged ? b === charged.block : !isTable(b)));
+  const elimLines = new Set(elim ? [] : listRows(sEliminated?.blocks ?? [], 2).map((r) => r.block));
+  unused(sEliminated, (b) => (elim ? b === elim.block : elimLines.has(b)));
+  const timeLines = new Set(tlLines.map((r) => r.block));
+  unused(sTimeline, (b) => (tl ? b === tl.block : timeLines.has(b)));
+
+  const read = new Set([sSummary, sCharged, sEliminated, sNotConnected, sTimeline, sPrincipal, sSupporting, sRelations, ...(sPrincipal ? [sCorroborating] : [])]);
+  for (const s of report.subsections) if (!read.has(s) && s.blocks.length)
+    lost("UNKNOWN_PART_C_SECTION", `"${s.title}" is not a section of the Final Investigation Report (or is written twice), so it is not read.`, s.title, [s.title, writtenOf(s.blocks)].join("\n"));
+  // the header table and a stamp such as "CONFIDENTIAL — NOT PART OF THE INVESTIGATION FILE" say nothing about the case
+  const intro = withoutHeader(report.head).filter((b) => !(isTable(b) && b.kind === "table" && b.rows.some((r) => /^document\s*(type|ref)/i.test(r[0] ?? ""))) && !/^(?:strictly\s+)?confidential\b/i.test(writtenOf([b])));
+  lost("SOLUTION_TEXT_NOT_READ", "Text before the first section of the Final Investigation Report is not read.", report.title, writtenOf(intro));
+  const more = [...split.documents.filter((d) => d.part === "C" && d !== report).map((d) => ({ title: d.title, no: d.no, blocks: d.head, subs: d.subsections })),
+                ...split.dividers.filter((d) => d.part === "C").map((d) => ({ title: d.title, no: null, blocks: d.blocks, subs: d.subsections }))];
+  for (const d of more) {
+    const text = [writtenOf(d.blocks), ...d.subs.flatMap((s) => [s.title, writtenOf(s.blocks)])].filter(Boolean).join("\n");
+    if (/[\p{L}\p{N}]/u.test(text)) issues.push({ level: "warning", code: "UNKNOWN_PART_C_SECTION", location: d.no ?? "C", original: [d.title, text].join("\n"),
+      message: `"${d.title}" is in Part C but is not the Final Investigation Report, so it is not read.` });
+  }
 
   // ---------- INFERENCE: clue candidates and their importance ----------
   const clue_candidates: ClueCandidateOut[] = [];

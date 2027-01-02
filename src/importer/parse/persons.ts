@@ -1,8 +1,9 @@
 import type { Block } from "../read-docx.js";
 import { STATEMENT_TITLE, type DocSection, type SplitIssue, type SplitResult } from "../split.js";
-import { readFields, headerFields, field, findTable, cellOf, normLabel, listRows } from "../util/fields.js";
+import { readFields, headerFields, field, findTable, cellOf, normLabel, listRows, writtenOf } from "../util/fields.js";
 import { normPersonRef } from "../util/codes.js";
 import { NameResolver, type KnownPerson } from "../util/names.js";
+import { parseAppearance, type Appearance } from "../util/appearance.js";
 
 /* =====================================================================
    PARSER — people and their known relationships
@@ -29,6 +30,7 @@ export interface PersonOut {
   relation_to_victim: string | null;
   bio: string | null;
   stated_alibi: string | null;
+  appearance: Appearance | null;
   hidden: boolean;
   source: string;
   confidence: number;
@@ -110,7 +112,13 @@ export function parsePersons(split: SplitResult): PersonsResult {
   };
 
   // add a person, or complete the one that already exists
-  function upsert(p: Omit<PersonOut, "key" | "aliases"> & { ref: string | null }, location: string): PersonOut {
+  function upsert(p: Omit<PersonOut, "key" | "aliases"> & { ref: string | null }, location: string, written: string): PersonOut | null {
+    // one letter (or nothing) names nobody: an error of the file, at its place
+    if (p.name.trim().length < 2) {
+      issues.push({ level: "error", code: "NAME_TOO_SHORT", location, original: written,
+        message: `"${p.name.trim()}" is not a person's name: a name needs at least 2 characters.` });
+      return null;
+    }
     const found = resolver.resolve(p.name);
     // a full name with a small spelling mistake ("Omer Khatib") is the same person, not a new one
     const sameName = found.key && (found.confidence >= 0.9 || (found.how === "fuzzy" && normLabel(p.name).includes(" ")));
@@ -123,8 +131,8 @@ export function parsePersons(split: SplitResult): PersonsResult {
     if (existing) {
       if (normPersonRef(p.ref) && normPersonRef(p.ref) !== existing.key)
         issues.push({ level: "error", code: "PERSON_REF_CONFLICT",
-          message: `${p.name} is ${existing.key} elsewhere but ${p.ref} here.`, location });
-      for (const k of ["status_label", "age", "occupation", "relation_to_victim", "bio", "stated_alibi"] as const)
+          message: `${p.name} is ${existing.key} elsewhere but ${p.ref} here; ${existing.key} is used.`, location, original: written });
+      for (const k of ["status_label", "age", "occupation", "relation_to_victim", "bio", "stated_alibi", "appearance"] as const)
         if (existing[k] === null && p[k] !== null) (existing as any)[k] = p[k];
       existing.hidden = existing.hidden && p.hidden;     // visible anywhere → visible
       return existing;
@@ -134,7 +142,7 @@ export function parsePersons(split: SplitResult): PersonsResult {
       issues.push({ level: "warning", code: "BAD_PERSON_REF", message: `"${p.ref}" is not a person reference like P-01; a new one was given.`, location });
     if (key && usedKeys().has(key)) {
       issues.push({ level: "error", code: "DUPLICATE_PERSON_REF",
-        message: `${key} is used for two different people (${persons.find((x) => x.key === key)!.name} and ${p.name}).`, location });
+        message: `${key} is used for two different people (${persons.find((x) => x.key === key)!.name} and ${p.name}); ${p.name} gets a new one.`, location, original: written });
       key = null;
     }
     const { ref: _ref, ...rest } = p;
@@ -154,25 +162,27 @@ export function parsePersons(split: SplitResult): PersonsResult {
       age: { words: ["Age"] },
       occupation: { words: ["Occupation", "Job", "Profession"] },
       relation: { words: ["Relation to Victim", "Relation", "Relationship to Victim", "Relationship"] },
+      appearance: { words: ["Appearance", "Looks", "Physical Description", "Description of Appearance"] },
     });
     // no table: the register may be written as a list of lines
     const rows = t ? t.rows : personListRows(all);
-    const col = t ? t.col : { ref: 0, name: 1, status: 2, age: 3, occupation: 4, relation: 5 };
+    const col = t ? t.col : { ref: 0, name: 1, status: 2, age: 3, occupation: 4, relation: 5, appearance: -1 };
     if (!rows.length) {
-      issues.push({ level: "error", code: "NO_PERSONS_TABLE", message: "The persons register has no table with Name and Status columns, and no list such as \"Name — Status — Age\".", location: d.no ?? d.title });
+      issues.push({ level: "error", code: "NO_PERSONS_TABLE", message: "The persons register has no table with Name and Status columns, and no list such as \"Name — Status — Age\".", location: d.no ?? d.title, original: writtenOf(all) });
       continue;
     }
     for (const row of rows) {
-      const name = cellOf(row, col.name);
-      if (!name) continue;
+      const name = cellOf(row, col.name) ?? "";
+      if (!row.some((c) => /[\p{L}\p{N}]/u.test(c))) continue;             // an empty row
       const status = cellOf(row, col.status);
       const relation = cellOf(row, col.relation);
       upsert({
         ref: cellOf(row, col.ref), name, role: roleOf(status), status_label: status,
         age: toAge(cellOf(row, col.age)), occupation: cellOf(row, col.occupation),
         relation_to_victim: relation && relation !== "—" && relation !== "-" ? relation : null,
-        bio: null, stated_alibi: null, hidden: hidden(d), source: docRef(d), confidence: 1,
-      }, d.no ?? d.title);
+        bio: null, stated_alibi: null, appearance: parseAppearance(cellOf(row, col.appearance)),
+        hidden: hidden(d), source: docRef(d), confidence: 1,
+      }, d.no ?? d.title, row.join(" | "));
     }
 
     // background notes: a subsection titled with a person's name
@@ -197,7 +207,7 @@ export function parsePersons(split: SplitResult): PersonsResult {
       const label = cellOf(row, rel!.col.label);
       if (!ra.key || !rb.key || !label) {
         issues.push({ level: "warning", code: "UNRESOLVED_RELATIONSHIP",
-          message: `Relationship "${row.join(" / ")}" names an unknown person.`, location: d.no ?? d.title });
+          message: `Relationship "${row.join(" / ")}" names an unknown person.`, location: d.no ?? d.title, original: row.join(" | ") });
         continue;
       }
       connections.push({ key: `${ra.key}~${rb.key}`, person_a: ra.key, person_b: rb.key, label,
@@ -220,9 +230,10 @@ export function parsePersons(split: SplitResult): PersonsResult {
       upsert({
         ref: field(f, "Person Ref.", "Person Ref", "Person ID"), name, role: roleOf(status), status_label: status,
         age: toAge(field(f, "Age")), occupation: field(f, "Occupation"), relation_to_victim: null,
-        bio: null, stated_alibi: null, hidden: hidden(d), source: field(f, "Document Ref.") ?? docRef(d),
+        bio: null, stated_alibi: null, appearance: parseAppearance(field(f, "Appearance")),
+        hidden: hidden(d), source: field(f, "Document Ref.") ?? docRef(d),
         confidence: 0.9,
-      }, `${d.no ?? d.title} > ${u.title}`);
+      }, `${d.no ?? d.title} > ${u.title}`, u.title);
     }
   }
 
@@ -236,12 +247,12 @@ export function parsePersons(split: SplitResult): PersonsResult {
       const known = resolver.resolve(name);
       if (known.key && known.confidence >= 0.9) continue;
       const relation = field(f, "Relation", "Relationship");
-      upsert({
+      const added = upsert({
         ref: field(f, "Person Ref.", "Person Ref"), name, role: "related", status_label: null,
-        age: null, occupation: null, relation_to_victim: null, bio: relation, stated_alibi: null,
+        age: null, occupation: null, relation_to_victim: null, bio: relation, stated_alibi: null, appearance: null,
         hidden: hidden(d), source: docRef(d), confidence: field(f, "Person Ref.") ? 0.9 : 0.6,
-      }, `${d.no ?? d.title} > ${s.title}`);
-      if (!field(f, "Person Ref.", "Person Ref"))
+      }, `${d.no ?? d.title} > ${s.title}`, s.title);
+      if (added && !field(f, "Person Ref.", "Person Ref"))
         issues.push({ level: "warning", code: "NEW_PERSON_FROM_POST",
           message: `"${name}" appears only as the author of a post; please confirm this person.`, location: `${d.no ?? d.title} > ${s.title}` });
     }
