@@ -1,0 +1,16 @@
+{
+ "cases/QD-003_The_Night_Bus.docx": "26dab2c63ac234d0c806ced2853219a8",
+ "cases/QD-004_The_Vineyard.docx": "8580eea017f79be8adabb38ad3bd5c8e",
+ "cases/QD-005_The_Pharmacy.docx": "ff9f7c2a5550cb8975454a8126dacf68",
+ "cases/QD-006A_Solution_In_Part_B.docx": "a70f7e729bc92b6ef9c07f18bacdb375",
+ "cases/QD-006B_Broken_Solution.docx": "01d04222575fe2fc76b300841afe6735",
+ "cases/QD-007_The_Wedding_Hall.docx": "e2e42142208b6597f49cb483534f8904",
+ "cases/QD-008_The_Library.docx": "e0de7d9be7e70f0f0f9a59b60f99c918",
+ "cases/external/QD-201_The_Last_Shift.docx": "57818b1b0339b38c1647bb4e0fba2e97",
+ "cases/external/QD-202_The_Clinic_Archive.docx": "990060d11eeaa43a2a97b1a7a7ddef4e",
+ "cases/external/QD-203_The_Rooftop_Signal.docx": "013f711d89705fccad2636aabededaa1",
+ "cases/external/QD-204_The_Blue_Ledger.docx": "49d1883f1b10a4b120ae5931e0cf2c41",
+ "cases/external/QD-999_Complex_Case.docx": "fcdcab87cd60708cd0e04467c633ba78",
+ "fixtures/QD-001_Police_Case_File.docx": "01047c2543997f9826c81a0cc5b41631",
+ "fixtures/QD-002_The_Olive_Press.docx": "70774b07e75a2354d55b4ba660726c70"
+}

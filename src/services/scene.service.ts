@@ -3,7 +3,9 @@ import type { Prisma } from "../generated/prisma/client.js";
 import { HttpError } from "../utils/HttpError.js";
 import { toPublicUrl } from "./storage.service.js";
 import { signedFileUrl } from "./file-access.service.js";
+import { hasReadablePage } from "./ocr.service.js";
 import { isLockedFor, recordContainerOpen, tryUnlock } from "./lock.service.js";
+import { messagesForUnlocks } from "./notification.service.js";
 import type { InspectInput } from "../validators/scene.validator.js";
 
 
@@ -125,7 +127,7 @@ export function iou(a: Box, b: Box) {
   return inter / (a.w * a.h + b.w * b.h - inter);
 }
 
-export async function matchRegion(where: { scene_id: bigint } | { evidence_id: bigint }, sel: Box) {
+export async function matchRegion(where: { scene_id: bigint } | { evidence_id: bigint } | { post_id: bigint }, sel: Box) {
   const regions = await prisma.image_regions.findMany({ where });
 
   let best: (typeof regions)[number] | null = null;
@@ -141,6 +143,9 @@ export async function matchRegion(where: { scene_id: bigint } | { evidence_id: b
 }
 
 
+// Writes the unlocks this clue fires for the player and returns what the response may say now: only
+// items the player can already see, with the Step 3.8 rules (notification.service). Never the admin's
+// notify_message of an item that is still hidden; that one waits for GET /cases/:caseId/notifications.
 export async function unlockByClue(
   progressId: bigint,
   caseId: bigint,
@@ -166,7 +171,9 @@ export async function unlockByClue(
     skipDuplicates: true,
   });
 
-  return fresh.map((r) => r.notify_message).filter((m): m is string => !!m);
+  const owner = await db.case_progress.findUnique({ where: { progress_id: progressId }, select: { user_id: true } });
+  if (!owner) return [];
+  return messagesForUnlocks({ userId: owner.user_id, caseId, progressId }, fresh.map((r) => r.rule_id), db);
 }
 
 
@@ -338,5 +345,7 @@ async function getContainerFiles(userId: bigint, progressId: bigint, caseId: big
     file_url: signedFileUrl(f.file_url, f.evidence_id, userId),
     thumbnail_url: signedFileUrl(f.thumbnail_url, f.evidence_id, userId, "thumb"),
     modified_at: f.collected_at?.toISOString() ?? null,
+    // the signed link has no file extension, so the game cannot tell by itself that a digital file is a picture
+    readable: hasReadablePage(f),
   }));
 }

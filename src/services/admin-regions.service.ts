@@ -1,6 +1,7 @@
 import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
 import { toPublicUrl } from "./storage.service.js";
+import { isPictureFile } from "./ocr.service.js";
 import type { RegionInput } from "../validators/admin-regions.validator.js";
 
 
@@ -71,7 +72,7 @@ export async function caseRegions(caseId: bigint) {
   });
   if (!kase) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
 
-  const [clues, scenes, files, regions] = await Promise.all([
+  const [clues, scenes, files, posts, regions] = await Promise.all([
     prisma.clues.findMany({
       where: { case_id: caseId },
       select: { clue_id: true, code: true, title: true },
@@ -83,13 +84,18 @@ export async function caseRegions(caseId: bigint) {
       orderBy: [{ display_order: "asc" }, { scene_id: "asc" }],
     }),
     prisma.evidence_items.findMany({
-      where: { case_id: caseId, origin_type: "police", media_type: { in: ["image", "document", "video"] } },
+      where: { case_id: caseId, origin_type: "police", media_type: { in: ["image", "document", "video", "digital", "object"] } },
       select: { evidence_id: true, code: true, title: true, media_type: true, file_url: true, container_clue_id: true },
       orderBy: [{ code: "asc" }, { evidence_id: "asc" }],
     }),
+    prisma.social_posts.findMany({
+      where: { case_id: caseId },
+      select: { post_id: true, code: true, caption: true, image_url: true, persons: { select: { full_name: true } } },
+      orderBy: { post_id: "asc" },
+    }),
     prisma.image_regions.findMany({
-      where: { case_id: caseId, post_id: null },
-      select: { ...regionSelect, scene_id: true, evidence_id: true },
+      where: { case_id: caseId },
+      select: { ...regionSelect, scene_id: true, evidence_id: true, post_id: true },
       orderBy: { region_id: "asc" },
     }),
   ]);
@@ -97,6 +103,10 @@ export async function caseRegions(caseId: bigint) {
   const codeOf = new Map(clues.map((c) => [c.clue_id, c.code]));
   const onScene = (id: bigint) => regions.filter((r) => r.scene_id === id).map(toDto);
   const onFile = (id: bigint) => regions.filter((r) => r.evidence_id === id).map(toDto);
+
+  const onPost = (id: bigint) => regions.filter((r) => r.post_id === id).map(toDto);
+  // digital evidence and objects have a picture to draw on only when their file is one (a screenshot, a photo)
+  const drawable = files.filter((f) => !["digital", "object"].includes(f.media_type) || isPictureFile(f.file_url));
 
   return {
     case: { case_id: kase.case_id.toString(), case_number: kase.case_number, title: kase.title },
@@ -107,7 +117,7 @@ export async function caseRegions(caseId: bigint) {
       image_url: toPublicUrl(s.image_url),
       regions: onScene(s.scene_id),
     })),
-    files: files.map((f) => ({
+    files: drawable.map((f) => ({
       evidence_id: f.evidence_id.toString(),
       code: f.code,
       title: f.title,
@@ -117,10 +127,18 @@ export async function caseRegions(caseId: bigint) {
       container_code: f.container_clue_id ? (codeOf.get(f.container_clue_id) ?? null) : null,
       regions: onFile(f.evidence_id),
     })),
+    posts: posts.map((p) => ({
+      post_id: p.post_id.toString(),
+      code: p.code,
+      author: p.persons.full_name,
+      caption: p.caption,
+      image_url: toPublicUrl(p.image_url),
+      regions: onPost(p.post_id),
+    })),
   };
 }
 
-type Target = { kind: "scene"; id: bigint } | { kind: "evidence"; id: bigint };
+type Target = { kind: "scene"; id: bigint } | { kind: "evidence"; id: bigint } | { kind: "post"; id: bigint };
 
 async function loadTarget(target: Target) {
   if (target.kind === "scene") {
@@ -130,6 +148,15 @@ async function loadTarget(target: Target) {
     });
     if (!scene) throw new HttpError(404, "Scene not found", "SCENE_NOT_FOUND");
     return { caseId: scene.case_id, where: { scene_id: target.id } };
+  }
+  if (target.kind === "post") {
+    const post = await prisma.social_posts.findUnique({
+      where: { post_id: target.id },
+      select: { case_id: true, image_url: true },
+    });
+    if (!post) throw new HttpError(404, "Post not found", "POST_NOT_FOUND");
+    if (!post.image_url) throw new HttpError(422, "This post has no picture", "POST_WITHOUT_PICTURE");
+    return { caseId: post.case_id, where: { post_id: target.id } };
   }
   const file = await prisma.evidence_items.findUnique({
     where: { evidence_id: target.id },
@@ -147,6 +174,9 @@ export async function saveRegions(target: Target, input: RegionInput[]) {
   if (target.kind === "scene" && input.some((r) => r.region_type === "text")) {
     throw new HttpError(422, "Text regions belong on files, not on the scene", "TEXT_ON_SCENE");
   }
+  if (target.kind === "post" && input.some((r) => r.region_type === "text")) {
+    throw new HttpError(422, "Text regions belong on files, not on a post", "TEXT_ON_POST");
+  }
 
 
   const clueIds = [...new Set(input.flatMap((r) => (r.clue_id ? [r.clue_id] : [])))];
@@ -160,6 +190,9 @@ export async function saveRegions(target: Target, input: RegionInput[]) {
   const codeOf = new Map(clues.map((c) => [c.clue_id, c.code]));
   for (const r of input) {
     const code = r.clue_id ? codeOf.get(r.clue_id) : undefined;
+    if (code && CONTAINER.test(code) && target.kind === "post") {
+      throw new HttpError(422, `${code} is opened on a scene, so a post cannot hold it`, "CONTAINER_ON_POST");
+    }
     if (code && CONTAINER.test(code) && r.region_type !== "area") {
       throw new HttpError(422, `${code} opens something, so its region must be an Area`, "CONTAINER_NOT_AREA");
     }
@@ -177,6 +210,16 @@ export async function saveRegions(target: Target, input: RegionInput[]) {
   }
   const keep = new Set(input.flatMap((r) => (r.region_id ? [r.region_id] : [])));
 
+  // deleting a region deletes the Lab pairs that use it (ON DELETE CASCADE): never without saying so
+  // (a published case is refused below, by the database, whatever the change is)
+  const gone = [...existingIds].filter((id) => !keep.has(id));
+  const used = gone.length
+    ? await prisma.comparison_rules.count({ where: { cases: { publish_status: "draft" }, OR: [{ region_a_id: { in: gone } }, { region_b_id: { in: gone } }] } })
+    : 0;
+  if (used) {
+    throw new HttpError(409, "A region you removed is part of a Lab comparison. Delete the comparison first", "REGION_IN_COMPARISON");
+  }
+
   const data = (r: RegionInput) => ({
     region_type: r.region_type,
     x: r.x,
@@ -191,7 +234,7 @@ export async function saveRegions(target: Target, input: RegionInput[]) {
 
   await prisma.$transaction([
     prisma.image_regions.deleteMany({
-      where: { ...where, region_id: { in: [...existingIds].filter((id) => !keep.has(id)) } },
+      where: { ...where, region_id: { in: gone } },
     }),
     ...input
       .filter((r) => r.region_id)
@@ -204,6 +247,7 @@ export async function saveRegions(target: Target, input: RegionInput[]) {
             case_id: caseId,
             scene_id: target.kind === "scene" ? target.id : null,
             evidence_id: target.kind === "evidence" ? target.id : null,
+            post_id: target.kind === "post" ? target.id : null,
             ...data(r),
           },
         }),

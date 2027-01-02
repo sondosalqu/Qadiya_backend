@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import request from "supertest";
 import { createApp } from "../../src/app.js";
 import { prisma } from "../../src/lib/prisma.js";
+import { publishFixtures, purgeTestCases } from "./fixtures.js";
 import { signToken } from "../../src/utils/jwt.js";
 import { visiblePersons, type PlayerScope } from "../../src/services/player-access.service.js";
 
@@ -20,6 +21,7 @@ const T = { timeout: 90_000 };
 type Ids = Record<string, bigint>;
 const x: Ids = {};      // case X (published)
 const y: Ids = {};      // case Y (published, another case)
+const z: Ids = {};      // case Z (a draft)
 const users: Ids = {};
 const tok: Record<string, string> = {};
 
@@ -58,10 +60,10 @@ const fire = async (who: string, rule: string) => {
   await prisma.progress_unlocks.create({ data: { progress_id: progress.progress_id, rule_id: need(x, rule) } });
 };
 
-async function makeCase(o: Ids, number: string, publish: boolean) {
+async function makeCase(o: Ids, number: string) {
   o.case = (await prisma.cases.create({
     data: { case_number: number, title: `Case ${number}`, case_type: "murder", created_by: need(users, "admin"),
-            summary_text: "Summary", initial_brief: "Brief", publish_status: publish ? "published" : "draft" },
+            summary_text: "Summary", initial_brief: "Brief", publish_status: "draft" },   // published once filled (v4.9)
     select: { case_id: true },
   })).case_id;
   o.clue = (await prisma.clues.create({ data: { case_id: o.case, code: "CL-01", title: "A clue" }, select: { clue_id: true } })).clue_id;
@@ -85,8 +87,9 @@ beforeAll(async () => {
     tok[k] = signToken({ sub: String(users[k]), role });
   }
 
-  await makeCase(x, `TEST-CF-${RUN}`, true);
-  await makeCase(y, `TEST-CF2-${RUN}`, true);
+  await makeCase(x, `TEST-CF-${RUN}`);
+  await makeCase(y, `TEST-CF2-${RUN}`);
+  await makeCase(z, `TEST-CF3-${RUN}`);   // stays a draft
   const c = need(x, "case");
 
   await person(x, "p1", "Visible One", false, 1);
@@ -152,12 +155,16 @@ beforeAll(async () => {
     select: { rule_id: true },
   })).rule_id;
 
+  // the victim is the hidden person (the API names it only to who revealed it)
+  await prisma.cases.update({ where: { case_id: c }, data: { victim_person_id: need(x, "ph") } });
+  await publishFixtures(c, need(y, "case"));   // filled as drafts, then published (v4.9)
+
   // a and b open case X (c never does)
   for (const who of ["a", "b"]) expect((await request(app).post(`/api/cases/${c}/open`).set({ Authorization: `Bearer ${tok[who]}` })).status).toBe(200);
 }, 180_000);
 
 afterAll(async () => {
-  await prisma.cases.deleteMany({ where: { case_number: { in: [`TEST-CF-${RUN}`, `TEST-CF2-${RUN}`] } } });
+  await purgeTestCases({ numbers: [`TEST-CF-${RUN}`, `TEST-CF2-${RUN}`, `TEST-CF3-${RUN}`] });
   await prisma.users.deleteMany({ where: { username: { startsWith: `cf_${RUN.toLowerCase()}_` } } });
 }, 60_000);
 
@@ -175,9 +182,7 @@ describe("access", () => {
   });
 
   it("404 for a draft case, a missing case, and a hidden person; 422 for a bad id", T, async () => {
-    const draft = await prisma.cases.update({ where: { case_id: need(y, "case") }, data: { publish_status: "draft" }, select: { case_id: true } });
-    expect((await get("a", `${draft.case_id}/file`)).status).toBe(404);
-    await prisma.cases.update({ where: { case_id: need(y, "case") }, data: { publish_status: "published" } });
+    expect((await get("a", `${need(z, "case")}/file`)).status).toBe(404);   // a draft (a published case never goes back)
 
     expect((await get("a", `999999999999/file`)).status).toBe(404);
     expect((await get("a", `${need(x, "case")}/people/${need(x, "ph")}`)).status).toBe(404);
@@ -259,7 +264,6 @@ describe("unlocks", () => {
   });
 
   it("the victim is named only when the victim is visible", T, async () => {
-    await prisma.cases.update({ where: { case_id: need(x, "case") }, data: { victim_person_id: need(x, "ph") } });
     expect((await get("a", `${need(x, "case")}/file`)).body.case.victim_person_id).toBe(String(need(x, "ph")));
     expect((await get("b", `${need(x, "case")}/file`)).body.case.victim_person_id).toBeNull();
   });
@@ -267,9 +271,10 @@ describe("unlocks", () => {
 
 describe("rules belong to their case (the database refuses the rest)", () => {
   it("a rule of case Y cannot target an item of case X", T, async () => {
+    // on a draft (a published case refuses any new rule anyway): the cross-case check itself
     await expect(prisma.unlock_rules.create({
-      data: { case_id: need(y, "case"), trigger_type: "clue_found", trigger_clue_id: need(y, "clue"), unlock_statement_id: need(x, "s2") },
-    })).rejects.toThrow();
+      data: { case_id: need(z, "case"), trigger_type: "clue_found", trigger_clue_id: need(z, "clue"), unlock_statement_id: need(x, "s2") },
+    })).rejects.toThrow(/belongs to case/);
   });
 
   it("a player's progress in case X cannot hold an unlock of a rule of case Y", T, async () => {

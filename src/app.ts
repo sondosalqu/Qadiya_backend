@@ -27,6 +27,14 @@ export function createApp(options: AppOptions = {}) {
   );
   app.use(helmet());
 
+  // before the files too: the finale draws the case's pictures on its big screen (a canvas), and a browser allows that only with CORS
+  const origins = env.CORS_ORIGINS.split(",").map((o) => o.trim());
+  const localNetwork = /^https?:\/\/(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?::\d+)?$/;
+  app.use(cors({
+    origin: (origin, done) =>
+      done(null, !origin || origins.includes(origin) || (env.NODE_ENV !== "production" && localNetwork.test(origin))),
+  }));
+
   app.use(["/uploads", "/media"], blockProtectedFiles);
 
 
@@ -37,12 +45,6 @@ export function createApp(options: AppOptions = {}) {
     express.static(uploadDir, { index: false, dotfiles: "deny", maxAge: "7d", setHeaders: noStoreIfSigned }),     // ملف مش موجود → 404 العادي
   );
 
-  const origins = env.CORS_ORIGINS.split(",").map((o) => o.trim());
-  const localNetwork = /^https?:\/\/(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?::\d+)?$/;
-  app.use(cors({
-    origin: (origin, done) =>
-      done(null, !origin || origins.includes(origin) || (env.NODE_ENV !== "production" && localNetwork.test(origin))),
-  }));
   app.use("/api/admin/cases/import", express.json({ limit: "10mb" }));
   app.use(express.json({ limit: "1mb" }));
   app.use(morgan("dev"));

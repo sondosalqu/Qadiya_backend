@@ -3,8 +3,9 @@ BEGIN;
 
 
 
-INSERT INTO users (full_name, username, email, password_hash, role)
-VALUES ('Test Admin', 'qd_test_admin', 'qd_test_admin@example.com', '$2a$10$YBjki5tB2PnxYaLKfYHnJ.e6o8bzigLK4zpo0iM0jS/uCr5tXektG', 'admin')
+-- only the owner of the test cases: it is disabled and has no password, nobody signs in with it
+INSERT INTO users (full_name, username, email, password_hash, role, is_active)
+VALUES ('Test Admin', 'qd_test_admin', 'qd_test_admin@example.com', 'no-password', 'admin', false)
 ON CONFLICT (username) DO NOTHING;
 
 

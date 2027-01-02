@@ -56,6 +56,7 @@ export interface SplitIssue {
   code: string;
   message: string;
   location: string | null;
+  original?: string;             // what was written, when it is not in the extraction (see issue-policy.ts)
 }
 
 // a PART marker that only divides the file ("PART B — SUPPLEMENTARY DOCUMENTS")
@@ -67,10 +68,21 @@ export interface Divider {
   subsections: SubSection[];
 }
 
+/* "8. Character Sheets" of Part C. It is taken OUT of the documents before anything is classified, so no
+   other parser (ground truth, evidence, people …) ever reads it: a title such as "Relationships" or a
+   fact about E-03 inside a sheet cannot mix with the solution or with what players see. */
+export interface CharacterSheetsSection {
+  location: string;              // "C1 > 8. Character Sheets"
+  intro: Block[];                // written under the title, before the first "Character: Full Name"
+  sheets: SubSection[];          // every inner title below it (normally "Character: Full Name")
+}
+
 export interface SplitResult {
   cover: Block[];
   documents: DocSection[];
   dividers: Divider[];
+  characterSheets: CharacterSheetsSection[];
+  misplacedSheets: CharacterSheetsSection[];   // written in Part A or B, which players read: refused, never parsed
   issues: SplitIssue[];
 }
 
@@ -83,6 +95,8 @@ const PART_B_WORDS = /^(?:supplementary|additional|further|subsequent)\s+(?:mate
 // the title of one statement: "Statement of: X", "Interview with X", "Second Interview with: X", "Testimony of X"
 // (a note in brackets after the name is not part of it: "Statement of: Rami Qadri (second interview)")
 export const STATEMENT_TITLE = /\b(?:statement|interview|testimony|deposition)\s+(?:of|with|by)\s*:?\s*(.+?)(?:\s*\([^)]*\))?\s*$/i;
+const SHEETS_TITLE = /^(?:[ABC]?\s?\d{1,2}\s*[.)]?\s*)?(?:[—–:-]\s*)?character\s+sheets?\b/i;
+export const CHARACTER_TITLE = /^character\s*[:—–-]\s*(.*)$/i;       // "Character: Rami Qadri"
 const DOC_RE = /^([ABC])\s?(\d{1,2})[.)]\s+(.+)$/i;
 const MAX_BOUNDARY_LEN = 140;                 // a boundary is a title, not a paragraph
 const QA_RE = /^[QA]\s*[:.]/;                  // interview lines are never titles
@@ -208,6 +222,39 @@ function boundaryOf(b: Block, anyHeading: boolean, insideIndex: boolean): Bounda
   return null;
 }
 
+// ---------- the character sheets ----------
+type OpenDoc = DocSection & { fromPartMarker: boolean };
+function takeCharacterSheets(docs: OpenDoc[]): { docs: OpenDoc[]; sections: CharacterSheetsSection[]; misplaced: CharacterSheetsSection[] } {
+  const sections: CharacterSheetsSection[] = [];
+  const misplaced: CharacterSheetsSection[] = [];
+  const kept: OpenDoc[] = [];
+  // Part A and B are read by players: the sheets are refused there (parseCharacters reports them), and are in no document
+  const take = (d: OpenDoc, s: CharacterSheetsSection) => { (d.part === "C" ? sections : misplaced).push(s); };
+  for (const d of docs) {
+    if (/\b(index|contents)\b/i.test(d.title)) { kept.push(d); continue; }      // only listed there
+    if (SHEETS_TITLE.test(d.title)) {                                            // written as a document of its own
+      take(d, { location: `${d.no ?? d.part} > ${d.title}`, intro: d.head, sheets: d.subsections });
+      continue;
+    }
+    const rest: SubSection[] = [];
+    let open: { level: number; s: CharacterSheetsSection } | null = null;
+    for (const sub of d.subsections) {
+      if (SHEETS_TITLE.test(sub.title.trim())) {
+        open = { level: sub.level, s: { location: `${d.no ?? d.part} > ${sub.title}`, intro: sub.blocks, sheets: [] } };
+        take(d, open.s);
+      } else if (open && (sub.level > open.level || CHARACTER_TITLE.test(sub.title.trim()))) {
+        open.s.sheets.push(sub);                 // (a file without headings has one level only: the title decides)
+      } else {
+        open = null;
+        rest.push(sub);
+      }
+    }
+    d.subsections = rest;
+    kept.push(d);
+  }
+  return { docs: kept, sections, misplaced };
+}
+
 // ---------- main ----------
 export function splitDocument(blocks: Block[]): SplitResult {
   const issues: SplitIssue[] = [];
@@ -279,10 +326,11 @@ export function splitDocument(blocks: Block[]): SplitResult {
   // a PART marker becomes a document only if no numbered document follows it in that part and
   // something is written under it (PART C — FINAL INVESTIGATION REPORT is a document;
   // PART B — SUPPLEMENTARY DOCUMENTS, followed directly by the next title, is just a divider)
+  const { docs: plain, sections: characterSheets, misplaced: misplacedSheets } = takeCharacterSheets(docs);
   const documents: DocSection[] = [];
   const dividers: Divider[] = [];
-  for (const d of docs) {
-    const hasNumbered = docs.some((o) => o !== d && !o.fromPartMarker && o.part === d.part && o.no);
+  for (const d of plain) {
+    const hasNumbered = plain.some((o) => o !== d && !o.fromPartMarker && o.part === d.part && o.no);
     const empty = d.head.every((b) => b.kind !== "table" && !b.text.trim()) && !d.subsections.length;   // nothing written under it
     if (d.fromPartMarker && (hasNumbered || empty)) {
       // keep its text: nothing written in the file may disappear
@@ -354,5 +402,5 @@ export function splitDocument(blocks: Block[]): SplitResult {
   if (cover.length === 0)
     issues.push({ level: "warning", code: "NO_COVER", message: "The file has no cover page before the first document.", location: null });
 
-  return { cover, documents, dividers, issues };
+  return { cover, documents, dividers, characterSheets, misplacedSheets, issues };
 }

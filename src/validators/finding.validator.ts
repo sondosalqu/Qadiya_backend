@@ -60,6 +60,14 @@ export const saveFindingSchema = z.discriminatedUnion("kind", [
     h: size,
   }),
 
+  // a social post's picture: all of it, or a part of it (box)
+  z.object({
+    kind: z.literal("post"),
+    case_id: idString,
+    post_id: idString,
+    box: z.object({ x: ratio, y: ratio, w: size, h: size }).optional(),
+  }),
+
   // سطر أو فقرة اختارها اللاعب من ورقة/كتاب: بينحفظ مع النص
   z.object({
     kind: z.literal("text_selection"),

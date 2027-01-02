@@ -1,27 +1,50 @@
 import type { Request, Response } from "express";
 import * as importService from "../services/case-import.service.js";
+import * as draftService from "../services/admin-draft.service.js";
 import * as mediaService from "../services/case-media.service.js";
-import { caseIdParamSchema, extractionBodySchema, mediaSlotParamsSchema } from "../validators/admin-cases.validator.js";
+import { caseIdParamSchema, caseListQuerySchema, commitBodySchema, extractionBodySchema, mediaSlotParamsSchema } from "../validators/admin-cases.validator.js";
 
+// ---------- a saved case ----------
+export async function listDrafts(req: Request, res: Response) {
+  caseListQuerySchema.parse(req.query);
+  res.json({ cases: await draftService.listDrafts() });
+}
+
+export async function getCaseFile(req: Request, res: Response) {
+  const { caseId } = caseIdParamSchema.parse(req.params);
+  res.json(await draftService.getCaseFile(caseId));
+}
+
+export async function getSolution(req: Request, res: Response) {
+  const { caseId } = caseIdParamSchema.parse(req.params);
+  res.json(await draftService.getSolution(caseId));
+}
+
+// ---------- import ----------
 export async function previewImport(req: Request, res: Response) {
-  const result = await importService.previewCase(req.file!.buffer);   // uploadDocx تأكد إنه في ملف
+  const result = await importService.previewCase(req.file!.buffer, res.locals.user.id);   // uploadDocx تأكد إنه في ملف
   res.json(result);
 }
 
 export async function validateImport(req: Request, res: Response) {
-  const { extraction } = extractionBodySchema.parse(req.body ?? {});
-  res.json(await importService.problemsOf(extraction));
+  const { extraction, original } = extractionBodySchema.parse(req.body ?? {});
+  res.json(await importService.validateCase(original, extraction, res.locals.user.id));
 }
 
 export async function commitImport(req: Request, res: Response) {
-  const { extraction } = extractionBodySchema.parse(req.body ?? {});
-  const result = await importService.commitCase(extraction, res.locals.user.id);
+  const body = commitBodySchema.parse(req.body ?? {});
+  const result = await importService.commitCase(body, res.locals.user.id);
   res.status(201).json(result);
 }
 
 export async function publishCase(req: Request, res: Response) {
   const { caseId } = caseIdParamSchema.parse(req.params);
   res.json(await importService.publishCase(caseId));
+}
+
+export async function publishCheck(req: Request, res: Response) {
+  const { caseId } = caseIdParamSchema.parse(req.params);
+  res.json(await importService.publishCheck(caseId));
 }
 
 export async function deleteCase(req: Request, res: Response) {

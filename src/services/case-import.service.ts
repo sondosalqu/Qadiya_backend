@@ -2,17 +2,24 @@ import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
 import { extractCase } from "../importer/extract.js";
 import { DocxReadError } from "../importer/read-docx.js";
-import { extractionSchema, importReadyExtractionSchema, type Extraction } from "../importer/schema.js";
+import { compareCases, type Change } from "../importer/changes.js";
+import { actionOf, liveProblems } from "../importer/issue-policy.js";
+import { signOriginal, verifyOriginal } from "./import-original.service.js";
+import { extractionSchema, importReadyExtractionSchema, interrogableOf, rejectedCharacterSchema, type Extraction } from "../importer/schema.js";
 import { dayOf, toIso } from "../importer/util/dates.js";
 import type { Prisma } from "../generated/prisma/client.js";
 import { mediaUrlsOf } from "./case-media.service.js";
-import { removeUrls } from "./storage.service.js";
+import { withDraftCase } from "./draft-guard.service.js";
+import { removeUnreferenced } from "./file-refs.service.js";
+import { checkReachability } from "./reachability.service.js";
+import { lockLooks, resolveLooks, savedLook, type LookOf } from "./character-look.service.js";
+import { appearanceSchema, VOICE_NAMES, type Appearance } from "../validators/knowledge.validator.js";
 
 /* =====================================================================
    استيراد قضية من ملف Word (للأدمن)
-     preview   → بيقرا الملف وبيرجّع الناتج + المشاكل      (ما بيكتب إشي)
-     validate  → بيفحص الـJSON بعد تعديل الأدمن             (ما بيكتب إشي)
-     commit    → بيكتب كل إشي بـ transaction وحدة كـ draft
+     preview   → بيقرا الملف وبيرجّع الناتج + المشاكل + الأصل موقّع   (ما بيكتب إشي)
+     validate  → بيفحص الـJSON بعد تعديل الأدمن وبيقارنه بالأصل      (ما بيكتب إشي)
+     commit    → بيتأكد من الأصل ومن موافقات الأدمن، وبيكتب كل إشي بـ transaction وحدة كـ draft
      publish   → بيتأكد إنها كاملة وبيخليها published
    ===================================================================== */
 
@@ -22,6 +29,8 @@ export interface Problem {
   message: string;
   location: string | null;         // مكانها بملف الورد ("A6 > Post by: X")
   path: string | null;             // مكانها بالـJSON ("persons.2.name")
+  fix_in_word?: true;              // ما بتتصلّح بالمراجعة: لازم ملف Word مصحّح
+  existing?: SavedCase;            // the case that is already in the database
 }
 
 type Tx = Prisma.TransactionClient;
@@ -74,37 +83,164 @@ function lengthProblems(x: Extraction): Problem[] {
   return out;
 }
 
-async function caseNumberExists(caseNumber: unknown): Promise<boolean> {
-  if (typeof caseNumber !== "string" || !caseNumber) return false;
-  return !!(await prisma.cases.findUnique({ where: { case_number: caseNumber }, select: { case_id: true } }));
+// the victim can be interviewed only if the admin chose it (a victim who is alive, or on purpose): a warning, not an error
+function victimProblems(x: Extraction): Problem[] {
+  return x.persons.flatMap((p, i) =>
+    (p.key === x.case.victim || p.role === "victim") && interrogableOf(p, x.case.victim)
+      ? [{ level: "warning" as const, code: "VICTIM_INTERROGABLE", location: null, path: `persons.${i}.interrogable`,
+           message: `${p.name || p.key} is the victim and can be interviewed. Leave it on only if the victim is alive or it is meant so.` }]
+      : []);
 }
 
-// كل مشاكل الـJSON: مشاكل القراءة + قواعد الاستيراد + حدود الداتابيس + رقم القضية
-export async function problemsOf(x: unknown): Promise<{ ready: boolean; problems: Problem[] }> {
+// ---------- character sheets (Part C, section 8) ----------
+// the same limits as the Characters page (knowledge.validator), so a saved sheet can always be edited there
+const SHEET_LIMITS = { personality: 4000, speaking_style: 1000, fact: 1000, facts: 50 };
+
+// one of the interview voices, by its name (upper / lower case does not matter). Never a guess: anything else is null
+const voiceNamed = (name: string) => VOICE_NAMES.find((v) => v.toLowerCase() === name.trim().toLowerCase()) ?? null;
+
+function characterProblems(x: Extraction): Problem[] {
+  const out: Problem[] = [];
+  x.characters.forEach((c, i) => {
+    const p = x.persons.find((q) => q.key === c.person);
+    const name = p?.name ?? c.person;
+    const add = (level: Problem["level"], code: string, message: string, path: string) =>
+      out.push({ level, code, message: `${name}: ${message}`, location: c.source, path: `characters.${i}.${path}` });
+    const max = (value: string | null, limit: number, path: string) => {
+      if (value && value.length > limit) add("error", "TOO_LONG", `must be at most ${limit} characters (now ${value.length}).`, path);
+    };
+    max(c.personality, SHEET_LIMITS.personality, "personality");
+    max(c.speaking_style, SHEET_LIMITS.speaking_style, "speaking_style");
+    c.facts.forEach((f, j) => max(f.fact, SHEET_LIMITS.fact, `facts.${j}.fact`));
+    // the interview only admits true facts (interrogation.service), so such a lie never comes out in the game
+    c.facts.forEach((f, j) => {
+      if (f.disclosure === "on_confront" && !f.truthful)
+        add("warning", "LIE_WHEN_CONFRONTED", `fact ${j + 1} is a Lie told When Confronted. A confrontation only brings out true facts, so the player will never hear it. For a lie the character tells, write Free; for what the evidence brings out, write True.`, `facts.${j}.truthful`);
+    });
+    if (c.facts.length > SHEET_LIMITS.facts) add("error", "TOO_MANY_FACTS", `at most ${SHEET_LIMITS.facts} facts (now ${c.facts.length}).`, "facts");
+
+    if (c.voice_name === null) add("warning", "VOICE_NOT_SET", "no voice is chosen, so the default voice is used.", "voice_name");
+    else if (!voiceNamed(c.voice_name)) add("error", "UNKNOWN_VOICE", `"${c.voice_name}" is not an interview voice. Use one of: ${VOICE_NAMES.join(", ")}.`, "voice_name");
+
+    const look = appearanceSchema.safeParse(c.appearance ?? {});
+    if (!look.success)
+      for (const e of look.error.issues) add("error", "BAD_APPEARANCE", `${e.path.join(".").replace(/_/g, " ") || "the look"}: ${e.message}`, ["appearance", ...e.path].join("."));
+
+    if (p && !interrogableOf(p, x.case.victim))
+      add("warning", "CHARACTER_NOT_INTERROGABLE", "cannot be interviewed, so this character sheet is not used in the game.", "person");
+  });
+  return out;
+}
+
+// what section 8 says but could not be accepted: every reason, at its place. Read from the items themselves, not
+// from extraction.issues, so dropping an issue never lets one through
+function rejectedProblems(list: unknown): Problem[] {
+  const parsed = rejectedCharacterSchema.array().safeParse(list ?? []);
+  if (!parsed.success) return [];                    // the shape errors come from the gate
+  return parsed.data.flatMap((r, i) => {
+    if (r.removed) return [];
+    const at = (item: { reasons: { code: string; message: string }[]; source: string }, path: string) =>
+      item.reasons.map((q): Problem => ({ level: "error", code: q.code, message: q.message, location: item.source, path }));
+    return [...at(r, `characters_rejected.${i}`),
+      ...(r.kind === "sheet" ? r.inner.flatMap((n, j) => at(n, `characters_rejected.${i}.inner.${j}`)) : [])];
+  });
+}
+
+// ---------- is this case saved already? ----------
+export interface SavedCase { case_id: string; case_number: string; title: string; publish_status: string }
+const text = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+const described = (c: SavedCase) => `${c.publish_status === "draft" ? "saved as a draft" : c.publish_status} ("${c.title}")`;
+
+/* The same Word file again must never quietly become a second case:
+     - its number (as edited) is taken                      → error, nothing can be saved
+     - the number in the file is taken and was changed here → that change must be confirmed (Review changes)
+     - another case has the same title                      → warning */
+async function savedCases(original: Extraction, edited: Partial<Extraction>, changes: Change[] | null): Promise<Problem[]> {
+  const number = text(edited.case?.case_number), fileNumber = text(original.case.case_number);
+  const titles = [...new Set([text(edited.case?.title), text(original.case.title)].filter((t) => t !== null))];
+  const found = (await prisma.cases.findMany({
+    where: { OR: [{ case_number: { in: [number, fileNumber].filter((n) => n !== null) } }, ...titles.map((t) => ({ title: { equals: t, mode: "insensitive" as const } }))] },
+    orderBy: { case_id: "asc" }, select: { case_id: true, case_number: true, title: true, publish_status: true },
+  })).map((c): SavedCase => ({ ...c, case_id: String(c.case_id) }));
+
+  const at = { location: null, path: "case.case_number" };
+  const taken = found.find((c) => c.case_number === number);
+  if (taken) return [{ level: "error", code: "CASE_NUMBER_EXISTS", ...at, existing: taken, message: `A case numbered ${number} already exists: ${described(taken)}.` }];
+
+  const source = found.find((c) => c.case_number === fileNumber);
+  if (source) {
+    const message = `The number in the Word file, ${fileNumber}, is already ${described(source)}. Saving this one makes a second, separate case.`;
+    const change = changes?.find((c) => c.path === at.path);
+    if (change) { change.approval = true; change.reasons = [...change.reasons, { code: "FILE_NUMBER_EXISTS", message }]; }
+    return [{ level: "warning", code: "FILE_NUMBER_EXISTS", ...at, existing: source, message }];
+  }
+  // the title as edited here first, then the title of the file
+  const now = titles[0]?.toLowerCase();
+  const same = found.find((c) => c.title.toLowerCase() === now) ?? found[0];
+  return (same ? [same] : []).map((c) => ({ level: "warning", code: "SAME_TITLE_EXISTS", ...at, path: "case.title", existing: c,
+    message: `Another case has the same title: ${c.case_number}, ${described(c)}. Check that this is not the same case again.` }));
+}
+
+export interface Review {
+  ready: boolean;                  // no error is left (the changes are confirmed separately, when saving)
+  problems: Problem[];
+  changes: Change[] | null;        // null = the edited case has no valid shape yet, so it cannot be compared
+  fingerprint: string | null;      // of exactly this case and these changes; the confirmations are sent with it
+  /** by person key: the look the game will show, with the model of the library that was written or chosen */
+  looks: Record<string, { look: LookOf["look"]; sex_known: boolean }>;
+}
+
+/* Everything about an edited case: the reading errors, the rules of the import, the limits of the database,
+   the case number, and what is different from the Word file.
+   `original` is what the reader made (verified, see import-original.service). The reading issues come from IT:
+   the list in the edited case is ignored, so dropping an issue there changes nothing. */
+export async function reviewCase(original: Extraction, x: unknown): Promise<Review> {
   const problems: Problem[] = [];
   const body = (x ?? {}) as Partial<Extraction>;
 
-  if (Array.isArray(body.issues))
-    for (const i of body.issues) problems.push({ level: i.level, code: i.code, message: i.message, location: i.location ?? null, path: null });
+  // "fix" is looked for again in the edited case (liveProblems); "exclude" is a change that must be confirmed
+  for (const i of original.issues) {
+    const action = actionOf(i);
+    if (action === "block" || action === "note")
+      problems.push({ level: i.level, code: i.code, message: i.message, location: i.location, path: null, ...(action === "block" ? { fix_in_word: true as const } : {}) });
+  }
 
-  const gate = importReadyExtractionSchema.safeParse(x);
-  if (!gate.success)
-    for (const i of gate.error.issues) {
-      if (i.path[0] === "issues") continue;           // الأخطاء نفسها مكتوبة فوق
-      problems.push({ level: "error", code: "SCHEMA", message: i.message, location: null, path: i.path.join(".") });
-    }
+  const rejected = rejectedProblems(body.characters_rejected);
+  problems.push(...rejected);
 
   const shape = extractionSchema.safeParse(x);
-  if (shape.success) problems.push(...lengthProblems(shape.data));
+  const live = shape.success ? liveProblems(shape.data).map((p): Problem => ({ ...p, location: null })) : [];
+  problems.push(...live);
 
-  if (await caseNumberExists(body.case?.case_number))
-    problems.push({ level: "error", code: "CASE_NUMBER_EXISTS", message: `A case numbered ${body.case!.case_number} already exists.`, location: null, path: "case.case_number" });
+  const gate = importReadyExtractionSchema.safeParse(withoutIssues(x));
+  if (!gate.success)
+    for (const i of gate.error.issues) {
+      if (i.path[0] === "characters_rejected" && i.path.length === 2 && rejected.length) continue;   // the reasons are above
+      const path = i.path.join(".");
+      if (live.some((p) => p.level === "error" && p.path === path)) continue;
+      problems.push({ level: "error", code: "SCHEMA", message: i.message, location: null, path });
+    }
 
-  return { ready: !problems.some((p) => p.level === "error"), problems };
+  if (shape.success) problems.push(...lengthProblems(shape.data), ...victimProblems(shape.data), ...characterProblems(shape.data));
+
+  const compared = shape.success ? compareCases(original, shape.data) : { changes: null, fingerprint: null };
+  problems.push(...(await savedCases(original, body, compared.changes)));
+  return { ready: !problems.some((p) => p.level === "error"), problems, ...compared, looks: shape.success ? castOf(shape.data) : {} };
 }
+/** how everybody of the file will look in the game: what the register and the sheets say, the rest chosen (character-look.service) */
+function castOf(x: Extraction): Record<string, { look: LookOf["look"]; sex_known: boolean }> {
+  const sheets = new Map(x.characters.map((c) => [c.person, c]));
+  const looks = resolveLooks(x.persons.map((p) => ({
+    key: p.key, age: p.age, relation_to_victim: p.relation_to_victim, voice_name: sheets.get(p.key)?.voice_name ?? null,
+    saved: savedLook({ ...p.appearance, ...sheets.get(p.key)?.appearance }),
+  })));
+  return Object.fromEntries(x.persons.map((p, i) => [p.key, { look: looks[i].look, sex_known: looks[i].sexKnown }]));
+}
+// the errors of the reader are decided from the original, above
+const withoutIssues = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) ? { ...x, issues: [] } : x);
 
 // ---------- preview ----------
-export async function previewCase(file: Buffer) {
+export async function previewCase(file: Buffer, adminId: bigint) {
   let extraction: Extraction;
   try {
     extraction = await extractCase(file);
@@ -112,31 +248,60 @@ export async function previewCase(file: Buffer) {
     if (err instanceof DocxReadError) throw new HttpError(400, err.message, err.code);
     throw err;
   }
-  return { extraction, ...(await problemsOf(extraction)) };
+  return { extraction, original: signOriginal(extraction, adminId), ...(await reviewCase(extraction, extraction)) };
+}
+
+// ---------- validate ----------
+export async function validateCase(sentOriginal: unknown, x: unknown, adminId: bigint): Promise<Review> {
+  return reviewCase(verifyOriginal(sentOriginal, adminId), x);
 }
 
 // ---------- commit ----------
 export interface CommitResult {
   caseId: bigint;
   counts: Record<string, number>;
-  notSaved: { what: string; reason: string }[];
+  /* what the file or the review says and the database does not have:
+       excluded    left out by the admin, who confirmed it in the review
+       not_stored  read and part of the case, but there is no place for it in the database */
+  notSaved: { kind: "excluded" | "not_stored"; what: string; reason: string; text: string | null; location: string | null }[];
 }
+export interface Approvals { fingerprint: string; items: string[] }
 
-export async function commitCase(body: unknown, userId: bigint): Promise<CommitResult> {
-  // ممنوع نثق بالـclient: نفس الفحص كامل كمان مرة
-  const { problems } = await problemsOf(body);
-  const errors = problems.filter((p) => p.level === "error");
+export async function commitCase(sent: { extraction: unknown; original?: unknown; approvals?: Approvals }, userId: bigint): Promise<CommitResult> {
+  const original = verifyOriginal(sent.original, userId);
+  // ممنوع نثق بالـclient: نفس الفحص كامل كمان مرة، والفروقات بتنحسب هون
+  const review = await reviewCase(original, sent.extraction);
+  const errors = review.problems.filter((p) => p.level === "error");
   if (errors.some((p) => p.code === "CASE_NUMBER_EXISTS"))
-    throw new HttpError(409, "A case with this number already exists", "CASE_NUMBER_EXISTS", { problems });
-  if (errors.length) throw new HttpError(422, "The case is not ready to be saved", "NOT_READY", { problems });
+    throw new HttpError(409, "A case with this number already exists", "CASE_NUMBER_EXISTS", { ...review });
+  if (errors.length || !review.changes) throw new HttpError(422, "The case is not ready to be saved", "NOT_READY", { ...review });
 
-  const x = importReadyExtractionSchema.parse(body);
+  // the confirmations are for exactly this case: the same fingerprint, every change that needs one, and nothing else
+  const given = new Set(sent.approvals?.items);
+  const missing = review.changes.filter((c) => c.approval && !given.has(c.id));
+  const known = new Set(review.changes.map((c) => c.id));
+  if (sent.approvals?.fingerprint !== review.fingerprint || missing.length || [...given].some((id) => !known.has(id)))
+    throw new HttpError(422, missing.length
+      ? `${missing.length} change${missing.length === 1 ? " is" : "s are"} not confirmed. Check Review changes, then save again.`
+      : "The case was changed after its changes were confirmed. Check Review changes, then save again.", "CHANGES_NOT_CONFIRMED", { ...review });
+
+  const x = importReadyExtractionSchema.parse(withoutIssues(sent.extraction));
+  const excluded = review.changes.filter((c) => c.kind === "lost" || c.kind === "removed" || (c.kind === "changed" && c.after === "—")).map((c): CommitResult["notSaved"][number] => ({
+    kind: "excluded", what: c.what, text: c.before, location: c.location,
+    reason: c.kind === "lost" ? `not read from the file (${c.reasons.map((r) => r.code).join(", ")}); left out by the admin in the review`
+      : `removed by the admin in the review${c.reasons.length ? ` (${c.reasons.map((r) => r.code).join(", ")})` : ""}`,
+  }));
   try {
     // كل الكتابة بوحدة: أي غلط → ولا إشي بينحفظ
-    return await prisma.$transaction((tx) => writeCase(tx, x, userId), { maxWait: 15_000, timeout: 60_000 });
+    const saved = await prisma.$transaction((tx) => writeCase(tx, x, userId), { maxWait: 15_000, timeout: 60_000 });
+    // "Evidence Not Connected" that names an unknown exhibit: the admin left it out above, and that is also why it has
+    // no clue. One item, one cause: listed once. (Only this list; what is compared and confirmed does not change.)
+    const leftOut = new Set(review.changes.filter((c) => c.kind === "lost" && c.location?.endsWith("> Evidence Not Connected")).map((c) => c.before));
+    return { ...saved, notSaved: [...excluded, ...saved.notSaved.filter((n) => !(n.what === NOT_CONNECTED && leftOut.has(n.text)))] };
   } catch (err) {
     if ((err as { code?: string }).code === "P2002")
-      throw new HttpError(409, "A case with this number already exists", "CASE_NUMBER_EXISTS");
+      // someone saved it a moment ago: the new review says which case it is
+      throw new HttpError(409, "A case with this number already exists", "CASE_NUMBER_EXISTS", { ...(await reviewCase(original, sent.extraction)) });
     throw err;
   }
 }
@@ -180,9 +345,17 @@ function timelineDates(incidentAt: string | null, timeline: GroundTruth["timelin
   });
 }
 
+const NOT_CONNECTED = "evidence not connected to the crime";
 async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, userId: bigint): Promise<CommitResult> {
-  const notSaved: CommitResult["notSaved"] = [];
   const g = x.ground_truth;
+  // read, but the database has no place for it: said to the admin, never silent
+  const notSaved: CommitResult["notSaved"] = [];
+  const notStored = (what: string, reason: string, text: string | null = null) => notSaved.push({ kind: "not_stored", what, reason, text, location: null });
+  const nameOf = (key: string) => x.persons.find((p) => p.key === key)?.name ?? key;
+  for (const c of g.culprits) if (c.charge || c.role)
+    notStored(`the role and charge of ${nameOf(c.person)}`, "the solution stores only who is charged", [c.role, c.charge].filter(Boolean).join(" — "));
+  for (const e of g.eliminated) notStored(`the elimination of ${nameOf(e.person)}`, "the solution does not store who was eliminated", e.reason || null);
+  for (const n of g.not_connected) if (!n.ref) notStored(NOT_CONNECTED, "it names no exhibit, statement or post, so it has no clue", n.text);
 
   // 1. القضية (draft)
   const { case_id: caseId } = await tx.cases.create({
@@ -209,6 +382,8 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
       case_id: caseId, code: p.key, full_name: p.name, person_role: p.role, status_label: p.status_label,
       relation_to_victim: p.relation_to_victim, age: p.age, occupation: p.occupation, bio: p.bio,
       stated_alibi: p.stated_alibi, is_hidden_initially: p.hidden, display_order: i + 1,
+      // the admin's choice, or the default (the victim cannot be interviewed); an older request without the field gets the default
+      is_interrogable: interrogableOf(p, x.case.victim),
     })),
     select: { person_id: true, code: true },
   });
@@ -304,6 +479,10 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
   const extra = new Map<string, { key: string; title: string; evidence: string | null }>();
   const timelineClue = g.timeline.map((t) => (t.established_by.kind === "post" ? clueFor(x, extra, "post", t.established_by.key) : null));
   const relationClue = g.relationships.map((r) => (r.to.kind === "object" && r.evidence ? clueFor(x, extra, "evidence", r.evidence) : null));
+  // what reveals a character's fact: an exhibit or a post of this file (its clue), or a clue that is already here.
+  // The gate checked that it exists, so clueFor never makes a clue for something that is not in the case
+  const revealClue = x.characters.map((c) => c.facts.map((f) =>
+    !f.revealed_by ? null : f.revealed_by.kind === "clue" ? f.revealed_by.key : clueFor(x, extra, f.revealed_by.kind, f.revealed_by.key)));
 
   // كل حاوية = clue وحدة: الكود كود الحاوية، والعنوان عنوان الدليل، و evidence_id الدليل نفسه.
   // إذا في clue_candidate بنفس الكود فهي نفس الـclue (أهميتها بتروح لـ solution_clues تحت). باقي الأدلة بدون clue هلأ
@@ -360,7 +539,7 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
       ref.kind === "statement" ? { match_statement_id: statementId.get(ref.key)! } :
       ref.kind === "post" ? { match_clue_id: clueId.get(timelineClue[i]!)! } : null;
     if (!match) {
-      notSaved.push({ what: `timeline #${t.seq} "${t.event}"`, reason: `it is established by a ${ref.kind} (${ref.key}); only evidence, statements and posts can be matched` });
+      notStored(`timeline #${t.seq} "${t.event}"`, `it is established by a ${ref.kind} (${ref.key}); only evidence, statements and posts can be matched`);
       return;
     }
     timelineData.push({ case_id: caseId, seq: t.seq, title: t.event, occurred_at: date(when[i]), ...match });
@@ -372,13 +551,34 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
     const to = r.to.kind === "person" ? { to_person_id: pid(r.to.key) }
       : relationClue[i] ? { to_clue_id: clueId.get(relationClue[i]!)! } : null;
     if (!to) {
-      notSaved.push({ what: `relationship "${x.persons.find((p) => p.key === r.from)?.name} ${r.verb} ${r.to.kind === "object" ? r.to.name : ""}"`,
-                      reason: "the object has no evidence, so there is nothing to link it to" });
+      notStored(`relationship "${nameOf(r.from)} ${r.verb} ${r.to.kind === "object" ? r.to.name : ""}"`,
+                "the object has no evidence, so there is nothing to link it to");
       return;
     }
     relationshipData.push({ case_id: caseId, from_person_id: pid(r.from), relation_type: r.verb, ...to });
   });
   const relationships = await tx.solution_relationships.createMany({ data: relationshipData });
+
+  // 11. الشخصيات (Part C، القسم 8) — سرّي: للمقابلات بس، واللاعب ما بيشوفه. نفس أعمدة صفحة Characters
+  for (const c of x.characters)
+    await tx.persons.update({
+      where: { person_id: pid(c.person) },
+      data: {
+        personality_prompt: c.personality, speaking_style: c.speaking_style,
+        voice_name: c.voice_name === null ? null : voiceNamed(c.voice_name),
+        // what the sheet says wins over the register's description; what it leaves out stays
+        ...(c.appearance && Object.keys(c.appearance).length
+          ? { appearance: { ...x.persons.find((p) => p.key === c.person)?.appearance, ...appearanceSchema.parse(c.appearance) } satisfies Appearance } : {}),
+      },
+    });
+  const facts = await tx.character_knowledge.createMany({
+    data: x.characters.flatMap((c, i) => c.facts.map((f, j) => {
+      const code = revealClue[i][j];
+      const clue = code === null ? null : clueId.get(code);
+      if (clue === undefined) throw new Error(`Internal error: no clue ${code} for a fact of ${c.person}`);   // rolls everything back
+      return { person_id: pid(c.person), fact_text: f.fact, disclosure: f.disclosure, is_truthful: f.truthful, reveal_clue_id: clue };
+    })),
+  });
 
   return {
     caseId,
@@ -389,107 +589,92 @@ async function writeCase(tx: Tx, x: Extraction & { ground_truth: GroundTruth }, 
       police_observations: observations.count, social_posts: postId.size, social_post_tags: tags.count,
       clues: clueRows.length, case_solutions: 1, solution_culprits: culprits.count,
       solution_clues: solutionClues.count, solution_timeline: timeline.count, solution_relationships: relationships.count,
+      character_sheets: x.characters.length, character_knowledge: facts.count,
     },
     notSaved,
   };
 }
 
 // ---------- publish ----------
-export async function publishCase(caseId: bigint) {
-  const found = await prisma.cases.findUnique({
+export interface PublishIssue { code: string; message: string; kind?: string; id?: string; item_code?: string | null; chain?: string[] }
+
+/* Everything that must hold before players get the case. Read only; run with the publish transaction
+   (case row locked) or a read-only snapshot (publish-check). Errors block the publish, warnings do not.
+   The messages name hidden things: they go to the admin routes only. */
+export async function publishReport(db: Tx, caseId: bigint): Promise<{ problems: PublishIssue[]; warnings: PublishIssue[] }> {
+  const found = await db.cases.findUnique({
     where: { case_id: caseId },
     select: {
-      publish_status: true,
       crime_scenes: { where: { image_url: null }, select: { title: true } },
       // دليل صورة أو فيديو بدون ملف
       evidence_items: { where: { origin_type: "police", media_type: { in: ["image", "video"] }, file_url: null }, select: { code: true, title: true, media_type: true } },
-      case_solutions: { select: { _count: { select: { solution_culprits: true, solution_timeline: true } } } },
+      case_solutions: { select: { _count: { select: { solution_culprits: true, solution_timeline: true, solution_clues: { where: { importance: "critical" } } } } } },
     },
   });
   if (!found) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
-  if (found.publish_status !== "draft") throw new HttpError(409, "Only a draft case can be published", "NOT_A_DRAFT");
-
-  const problems: string[] = [
-    ...found.crime_scenes.map((s) => `scene ${s.title} has no image`),
-    ...found.evidence_items.map((e) => `evidence ${e.code} ${e.title} has no ${e.media_type === "video" ? "video" : "image"}`),
+  const problems: PublishIssue[] = [
+    ...found.crime_scenes.map((s) => ({ code: "SCENE_WITHOUT_IMAGE", message: `scene ${s.title} has no image` })),
+    ...found.evidence_items.map((e) => ({ code: "EVIDENCE_WITHOUT_FILE", message: `evidence ${e.code} ${e.title} has no ${e.media_type === "video" ? "video" : "image"}` })),
   ];
   const sol = found.case_solutions;
-  if (!sol) problems.push("the case has no solution");
+  if (!sol) problems.push({ code: "NO_SOLUTION", message: "the case has no solution" });
   else {
-    if (!sol._count.solution_culprits) problems.push("the solution has no culprit");
-    if (!sol._count.solution_timeline) problems.push("the solution timeline is empty");
+    if (!sol._count.solution_culprits) problems.push({ code: "NO_CULPRIT", message: "the solution has no culprit" });
+    if (!sol._count.solution_timeline) problems.push({ code: "NO_SOLUTION_TIMELINE", message: "the solution timeline is empty" });
+    // the final conclusion is scored against it: without one, two findings about nothing would be full evidence
+    if (!sol._count.solution_clues) problems.push({ code: "NO_CRITICAL_CLUE", message: "the solution has no critical evidence, so a conclusion could not be scored" });
   }
 
   // كل نظام كاميرات (CCTV-) فيه فيديو واحد على الأقل، وإلا ما في إشي يشوفه اللاعب.
   // (SQL مش _count: اسم العلاقة أطول من 63 حرف، و Postgres بيقص الـalias تبع Prisma)
-  const emptyCctv = await prisma.$queryRaw<{ code: string }[]>`
+  const emptyCctv = await db.$queryRaw<{ code: string }[]>`
     SELECT c.code FROM clues c
      WHERE c.case_id = ${caseId} AND c.code LIKE 'CCTV-%'
        AND NOT EXISTS (SELECT 1 FROM evidence_items e WHERE e.container_clue_id = c.clue_id AND e.media_type = 'video')
      ORDER BY c.code`;
-  for (const c of emptyCctv) problems.push(`CCTV ${c.code} has no video in it`);
+  for (const c of emptyCctv) problems.push({ code: "CCTV_WITHOUT_VIDEO", message: `CCTV ${c.code} has no video in it` });
 
-  const warnings = await publishWarnings(caseId);
-  if (problems.length) throw new HttpError(422, "The case cannot be published yet", "NOT_PUBLISHABLE", { problems, warnings });
-
-  await prisma.cases.update({ where: { case_id: caseId }, data: { publish_status: "published", updated_at: new Date() } });
-  return { caseId, publish_status: "published", warnings };
+  // Step 3.5: can the player reach every Part B item, every container file, every critical clue?
+  const reach = await checkReachability(db, caseId);
+  return { problems: [...problems, ...reach.problems], warnings: reach.warnings };
 }
 
-export interface PublishWarning { code: string; message: string }
+/* one transaction under the case lock (withDraftCase): the checks see the case exactly as it is
+   published, and no admin change can land between the checks and the publish */
+export async function publishCase(caseId: bigint) {
+  return withDraftCase(caseId, async (tx) => {
+    const { problems, warnings } = await publishReport(tx, caseId);
+    if (problems.length)
+      throw new HttpError(422, "The case cannot be published yet", "NOT_PUBLISHABLE",
+        { problems: problems.map((p) => p.message), details: problems, warnings });
 
-/* تحذيرات بس، مش أخطاء: خطوة المستطيلات وخطوة قواعد الـunlock لسا مش مبنيين، ولو كانوا
-   أخطاء ما كنا رح نقدر ننشر ولا قضية. بيصيروا أخطاء لما تنبني الخطوتين (docs/TODO.md) */
-async function publishWarnings(caseId: bigint): Promise<PublishWarning[]> {
-  // كل حاوية إلها منطقة على مشهد جريمة (المكان اللي اللاعب بيلاقيها فيه)
-  const noRegion = await prisma.$queryRaw<{ code: string; evidence: string | null }[]>`
-    SELECT c.code, e.code AS evidence
-      FROM clues c LEFT JOIN evidence_items e ON e.evidence_id = c.evidence_id
-     WHERE c.case_id = ${caseId} AND c.code ~ '^(DEV|DOC|BOOK|CCTV)-'
-       AND NOT EXISTS (SELECT 1 FROM image_regions r
-                        WHERE r.case_id = c.case_id AND r.scene_id IS NOT NULL
-                          AND (r.clue_id = c.clue_id OR (c.evidence_id IS NOT NULL AND r.linked_evidence_id = c.evidence_id)))
-     ORDER BY c.code`;
+    await lockLooks(tx, caseId);
+    // v4.10: the database lets a draft become published only in a transaction that says it passed these checks
+    await tx.$executeRaw`SELECT set_config('qadiya.publish_checked', ${String(caseId)}, true)`;
+    const done = await tx.cases.updateMany({ where: { case_id: caseId, publish_status: "draft" }, data: { publish_status: "published", updated_at: new Date() } });
+    if (done.count !== 1) throw new HttpError(409, "Only a draft case can be published", "NOT_A_DRAFT");
+    return { caseId, publish_status: "published", warnings };
+  }, "The case");
+}
 
-  // كل إشي مخفي (Part B) إله قاعدة unlock بتكشفه، وإلا ما رح يبيّن للاعب أبداً
-  const hidden = await prisma.$queryRaw<{ kind: string; label: string }[]>`
-    SELECT 'person' AS kind, coalesce(p.code, p.full_name) AS label FROM persons p
-     WHERE p.case_id = ${caseId} AND p.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_person_id = p.person_id)
-    UNION ALL
-    SELECT 'evidence', e.code FROM evidence_items e
-     WHERE e.case_id = ${caseId} AND e.origin_type = 'police' AND e.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_evidence_id = e.evidence_id)
-    UNION ALL
-    SELECT 'statement', coalesce(s.title, 'statement #' || s.display_order) FROM statements s
-     WHERE s.case_id = ${caseId} AND s.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_statement_id = s.statement_id)
-    UNION ALL
-    SELECT 'report', coalesce(r.source, r.title) FROM police_reports r
-     WHERE r.case_id = ${caseId} AND r.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_report_id = r.report_id)
-    UNION ALL
-    SELECT 'observation', left(o.description, 60) FROM police_observations o
-     WHERE o.case_id = ${caseId} AND o.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_observation_id = o.observation_id)
-    UNION ALL
-    SELECT 'post', coalesce(sp.code, 'post #' || sp.post_id) FROM social_posts sp
-     WHERE sp.case_id = ${caseId} AND sp.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_post_id = sp.post_id)
-    UNION ALL
-    SELECT 'scene', coalesce(cs.code, cs.title) FROM crime_scenes cs
-     WHERE cs.case_id = ${caseId} AND cs.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_scene_id = cs.scene_id)
-    UNION ALL
-    SELECT 'connection', pc.relation_label FROM person_connections pc
-     WHERE pc.case_id = ${caseId} AND pc.is_hidden_initially AND NOT EXISTS (SELECT 1 FROM unlock_rules u WHERE u.unlock_connection_id = pc.connection_id)`;
-
-  return [
-    ...noRegion.map((r) => ({ code: "CONTAINER_WITHOUT_REGION",
-      message: `container ${r.code}${r.evidence ? ` (${r.evidence})` : ""} has no region on a crime scene` })),
-    ...hidden.map((h) => ({ code: "HIDDEN_WITHOUT_UNLOCK_RULE", message: `hidden ${h.kind} ${h.label} has no unlock rule that reveals it` })),
-  ];
+/** The same checks without publishing (admin only): a read-only snapshot of the case. */
+export async function publishCheck(caseId: bigint) {
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe("SET TRANSACTION READ ONLY");        // it can never write, whatever it calls
+    const c = await tx.cases.findUnique({ where: { case_id: caseId }, select: { publish_status: true } });
+    if (!c) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
+    const { problems, warnings } = await publishReport(tx, caseId);
+    return { case_id: String(caseId), publish_status: c.publish_status, ready: problems.length === 0, problems, warnings };
+  }, { isolationLevel: "RepeatableRead", timeout: 30_000 });
 }
 
 // ---------- delete (draft بس) ----------
 export async function deleteDraft(caseId: bigint) {
-  const found = await prisma.cases.findUnique({ where: { case_id: caseId }, select: { publish_status: true } });
-  if (!found) throw new HttpError(404, "Case not found", "CASE_NOT_FOUND");
-  if (found.publish_status !== "draft") throw new HttpError(409, "A published case cannot be deleted", "NOT_A_DRAFT");
-  const files = await mediaUrlsOf(caseId);
-  await prisma.cases.delete({ where: { case_id: caseId } });
-  await removeUrls(files);                              // صورها وفيديوهاتها كمان
+  // under the case lock: a publish at the same moment either waits (and finds nothing) or wins (and this is 409)
+  const files = await withDraftCase(caseId, async (tx) => {
+    const urls = await mediaUrlsOf(caseId, tx);
+    await tx.cases.delete({ where: { case_id: caseId } });
+    return urls;
+  }, "The case");
+  await removeUnreferenced(files);                      // صورها وفيديوهاتها، إلا اللي لسا إلها استعمال
 }

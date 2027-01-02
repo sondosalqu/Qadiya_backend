@@ -1,11 +1,11 @@
 import { HttpError } from "../utils/HttpError.js";
 import { loadDeviceFileForPlayer } from "./finding.service.js";
-import { getCachedOcr } from "./ocr.service.js";
+import { getCachedOcr, hasReadablePage } from "./ocr.service.js";
 
 // سطور صفحة (للتضوية بعارض الورقة). ما فيها أي إشارة لأي سطر هو الدليل.
 export async function getPageLines(userId: bigint, evidenceId: bigint) {
   const { file } = await loadDeviceFileForPlayer(userId, evidenceId);
-  if (!["image", "document"].includes(file.media_type) || !file.file_url) {
+  if (!hasReadablePage(file) || !file.file_url) {
     throw new HttpError(422, "This file has no readable page", "NOT_READABLE");
   }
 

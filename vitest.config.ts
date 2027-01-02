@@ -1,6 +1,6 @@
 import { defineConfig } from "vitest/config";
 
-// unit: the importer, no database.
+// unit: the importer and pure logic (tests/unit), no database.
 // api:  writes to the database → only on the Neon test branch (tests/api/test-database.ts checks it first).
 export default defineConfig({
   test: {

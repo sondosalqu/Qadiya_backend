@@ -1,6 +1,6 @@
 import { prisma } from "../lib/prisma.js";
 import { HttpError } from "../utils/HttpError.js";
-import { getCachedOcr } from "./ocr.service.js";
+import { getCachedOcr, hasReadablePage } from "./ocr.service.js";
 import { formatTime, getFrame } from "./frame.service.js";
 import { toPublicUrl } from "./storage.service.js";
 
@@ -17,7 +17,7 @@ async function loadEvidence(evidenceId: bigint) {
 
 export async function evidenceLines(evidenceId: bigint) {
   const file = await loadEvidence(evidenceId);
-  if (!["image", "document"].includes(file.media_type)) {
+  if (!hasReadablePage(file)) {
     throw new HttpError(422, "This file has no readable page", "NOT_READABLE");
   }
   const page = await getCachedOcr(file.file_url);
