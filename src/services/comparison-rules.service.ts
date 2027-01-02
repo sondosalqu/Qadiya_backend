@@ -1,18 +1,20 @@
 import { prisma } from "../lib/prisma.js";
+import type { Prisma } from "../generated/prisma/client.js";
 import { HttpError } from "../utils/HttpError.js";
 import { withDraftCase, type Tx } from "./draft-guard.service.js";
 import { checkVersion, readIfMatch, versionOf } from "./draft-version.service.js";
 import { MATCH } from "../importer/suggest.js";
 import { isPictureFile } from "./ocr.service.js";
 import { toPublicUrl } from "./storage.service.js";
-import type { ClueInput, ComparisonInput } from "../validators/comparison-rules.validator.js";
+import type { ClueInput, ComparisonInput, NewRegionInput } from "../validators/comparison-rules.validator.js";
 
 /* =====================================================================
    The Lab comparisons of a case (admin only): which two regions prove something when the player
    compares them, and the clue the result gives. What that clue reveals is an unlock rule like any
    other (Game Rules); here it is only shown, so the admin sees what a comparison leads to.
 
-   The regions are drawn in the region editor (admin-regions.service). lab.service reads the rules:
+   The regions are drawn in the region editor (admin-regions.service), or here while the pair is made
+   (the region and the pair are saved in one transaction). lab.service reads the rules:
    the player's two selections must cover the two regions (min_overlap of each), and then
      - two different sources: the similarity must reach min_similarity;
      - two moments of the same video: something must have changed inside region B.
@@ -60,6 +62,23 @@ async function loadRegions(db: Tx, caseId: bigint) {
   });
 }
 type Region = Awaited<ReturnType<typeof loadRegions>>[number];
+
+/** every picture and video of the case the Lab can compare, also those without a region: a new region can be drawn on them */
+async function loadSources(db: Tx, caseId: bigint) {
+  const [scenes, files, posts] = await Promise.all([
+    db.crime_scenes.findMany({ where: { case_id: caseId }, orderBy: [{ display_order: "asc" }, { scene_id: "asc" }], select: { scene_id: true, code: true, title: true, image_url: true } }),
+    db.evidence_items.findMany({ where: { case_id: caseId, origin_type: "police", file_url: { not: null } }, orderBy: [{ code: "asc" }, { evidence_id: "asc" }],
+      select: { evidence_id: true, code: true, title: true, media_type: true, file_url: true } }),
+    db.social_posts.findMany({ where: { case_id: caseId, image_url: { not: null } }, orderBy: { post_id: "asc" }, select: { post_id: true, code: true, image_url: true, persons: { select: { full_name: true } } } }),
+  ]);
+  const all = [
+    ...scenes.map((s) => ({ kind: "scene" as const, id: String(s.scene_id), code: s.code, title: s.title, media: "image" as "image" | "video", file: s.image_url })),
+    ...files.map((e) => ({ kind: "evidence" as const, id: String(e.evidence_id), code: e.code, title: e.title, media: (e.media_type === "video" ? "video" : "image") as "image" | "video", file: e.file_url })),
+    ...posts.map((p) => ({ kind: "post" as const, id: String(p.post_id), code: p.code, title: `Post by ${p.persons.full_name}`, media: "image" as "image" | "video", file: p.image_url })),
+  ];
+  return all.filter((s) => (s.media === "video" ? !!s.file : isPictureFile(s.file)))
+    .map(({ file, ...s }) => ({ ...s, image_url: s.media === "video" ? null : toPublicUrl(file) }));
+}
 
 /** the Lab's own choice (lab.service): two moments of one video are checked for changes, anything else for likeness */
 export const modeOf = (a: Region, b: Region): "match" | "change" =>
@@ -186,14 +205,33 @@ export async function getComparisons(caseId: bigint) {
       rules: rules.map((r) => ruleDto(r, regions, clues)),
       suggestions: await suggestionsOf(tx, caseId, clues, regions, new Set(rules.map((r) => String(r.result_clue_id)))),
       options: {
-        regions, clues,
+        regions, clues, sources: await loadSources(tx, caseId),
         evidence: evidence.map((e) => ({ evidence_id: String(e.evidence_id), code: e.code, title: e.title })),
       },
     };
   }, { isolationLevel: "RepeatableRead", maxWait: 10_000, timeout: 30_000 });
 }
 
-async function checkInput(tx: Tx, caseId: bigint, input: ComparisonInput, ruleId: bigint | null) {
+/** the id of a region of the pair; a region drawn with the pair is saved first */
+async function savedRegion(tx: Tx, caseId: bigint, region: bigint | NewRegionInput): Promise<bigint> {
+  if (typeof region === "bigint") return region;
+  const { kind, id, title, ...box } = region;
+  if (!(await loadSources(tx, caseId)).some((s) => s.kind === kind && s.id === String(id)))
+    throw new HttpError(422, "That picture is not one the Lab can compare in this case", "SOURCE_NOT_IN_CASE");
+  const name = title.replace(/\.+$/, "");
+  const row = await tx.image_regions.create({
+    data: { case_id: caseId, [`${kind}_id`]: id, region_type: "object", ...box, observed_details: name ? `${name}.` : null } as Prisma.image_regionsUncheckedCreateInput,
+    select: { region_id: true },
+  });
+  return row.region_id;
+}
+
+type SavedInput = ComparisonInput & { region_a_id: bigint; region_b_id: bigint };
+const withSavedRegions = async (tx: Tx, caseId: bigint, input: ComparisonInput): Promise<SavedInput> => ({
+  ...input, region_a_id: await savedRegion(tx, caseId, input.region_a_id), region_b_id: await savedRegion(tx, caseId, input.region_b_id),
+});
+
+async function checkInput(tx: Tx, caseId: bigint, input: SavedInput, ruleId: bigint | null) {
   const regions = await loadRegions(tx, caseId);
   const clues = await cluesOf(tx, caseId);
   for (const [name, regionId] of [["A", input.region_a_id], ["B", input.region_b_id]] as const) {
@@ -218,8 +256,9 @@ async function checkInput(tx: Tx, caseId: bigint, input: ComparisonInput, ruleId
   return { regions, clues };
 }
 
-export async function createComparison(caseId: bigint, input: ComparisonInput) {
+export async function createComparison(caseId: bigint, body: ComparisonInput) {
   return withDraftCase(caseId, async (tx) => {
+    const input = await withSavedRegions(tx, caseId, body);
     const { regions, clues } = await checkInput(tx, caseId, input, null);
     return ruleDto(await tx.comparison_rules.create({ data: { case_id: caseId, ...input }, select: ruleSelect }), regions, clues);
   }, "Lab comparisons");
@@ -233,9 +272,10 @@ async function checkRule(tx: Tx, caseId: bigint, ruleId: bigint, ifMatch: string
     async () => ({ rule: ruleDto(r, await loadRegions(tx, caseId), await cluesOf(tx, caseId)) }));
 }
 
-export async function updateComparison(caseId: bigint, ruleId: bigint, input: ComparisonInput, ifMatch: string | undefined) {
+export async function updateComparison(caseId: bigint, ruleId: bigint, body: ComparisonInput, ifMatch: string | undefined) {
   return withDraftCase(caseId, async (tx) => {
     await checkRule(tx, caseId, ruleId, ifMatch);
+    const input = await withSavedRegions(tx, caseId, body);
     const { regions, clues } = await checkInput(tx, caseId, input, ruleId);
     return ruleDto(await tx.comparison_rules.update({ where: { rule_id: ruleId }, data: input, select: ruleSelect }), regions, clues);
   }, "Lab comparisons");

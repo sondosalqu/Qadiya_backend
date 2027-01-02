@@ -176,6 +176,31 @@ describe("comparison pairs", () => {
     expect((await get()).rules).toHaveLength(1);
   });
 
+  it("a region drawn while making the pair: saved with it, and nothing stays when the pair is refused", T, async () => {
+    const draw = (kind: string, id: string, more: object = {}) => ({ kind, id: String(need(id)), x: 0.5, y: 0.5, w: 0.2, h: 0.2, title: "Torn strap.", min_overlap: 0.3, ...more });
+    const regions = () => prisma.image_regions.count({ where: { case_id: need("case") } });
+    const sources = (await get()).options.sources as { kind: string; id: string }[];
+    const has = (kind: string, id: string) => sources.some((s) => s.kind === kind && s.id === String(need(id)));
+    expect([has("scene", "scene"), has("evidence", "photo"), has("post", "post")]).toEqual([true, true, true]);
+    expect([has("evidence", "noFile"), has("evidence", "dump"), has("post", "text")]).toEqual([false, false, false]);
+
+    const before = await regions();
+    const send = (body: object) => request(app).post(`${base()}/comparison-rules`).set(auth("admin")).send(body);
+    const body = { region_a_id: draw("evidence", "photo"), region_b_id: draw("post", "post"), min_similarity: 0.6, result_clue_id: String(need("bag")) };
+    expect((await send({ ...body, result_clue_id: String(need("foreign")) })).status).toBe(422);
+    expect((await send({ ...body, region_b_id: draw("evidence", "noFile") })).body.error.code).toBe("SOURCE_NOT_IN_CASE");
+    expect((await send({ ...body, region_b_id: draw("post", "post", { x: 0.9 }) })).status).toBe(422);
+    expect(await regions()).toBe(before);
+
+    const r = await send(body);
+    expect(r.status).toBe(201);
+    expect(r.body.rule.region_a).toMatchObject({ label: "Torn strap", region_type: "object", x: 0.5, w: 0.2, min_overlap: 0.3, source: { kind: "evidence", code: "E-01" } });
+    expect(await regions()).toBe(before + 2);
+
+    await request(app).delete(`${base()}/comparison-rules/${r.body.rule.rule_id}`).set({ ...auth("admin"), "If-Match": r.body.rule.version }).expect(204);
+    await prisma.image_regions.deleteMany({ where: { region_id: { in: [BigInt(r.body.rule.region_a.region_id), BigInt(r.body.rule.region_b.region_id)] } } });
+  });
+
   it("a region of a pair is not removed silently, a used clue neither", T, async () => {
     const r = await request(app).put(`/api/admin/analysis/posts/${need("post")}/regions`).set(auth("admin")).send({ regions: [] });
     expect([r.status, r.body.error.code]).toEqual([409, "REGION_IN_COMPARISON"]);
