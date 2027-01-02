@@ -518,10 +518,18 @@ const historySelect = {
   a_frame_time_sec: true,
   a_adjustments: true,
   a_crop_url: true,
+  a_x: true,
+  a_y: true,
+  a_w: true,
+  a_h: true,
   b_evidence_id: true,
   b_post_id: true,
   b_frame_time_sec: true,
   b_crop_url: true,
+  b_x: true,
+  b_y: true,
+  b_w: true,
+  b_h: true,
   similarity_score: true,
   similarities: true,
   differences: true,
@@ -572,8 +580,11 @@ function historyView(row: HistoryRow) {
     postId: bigint | null,
     time: Prisma.Decimal | null,
     crop: string | null,
+    box: (Prisma.Decimal | null)[],
   ) => {
     const t = time?.toNumber() ?? null;
+    const [x, y, w, h] = box.map((v) => v?.toNumber() ?? null);
+    const full = x === 0 && y === 0 && w === 1 && h === 1;
     return {
       title: evTitle ?? (postCode ? `Post ${postCode}` : "Social post"),
       evidence_id: evidenceId?.toString() ?? null,
@@ -581,6 +592,7 @@ function historyView(row: HistoryRow) {
       time: t,
       time_label: t !== null ? formatTime(t) : null,
       crop_url: toPublicUrl(crop),
+      box: x !== null && y !== null && w !== null && h !== null && !full ? { x, y, w, h } : null,
     };
   };
   const a = side(
@@ -590,6 +602,7 @@ function historyView(row: HistoryRow) {
     row.a_post_id,
     row.a_frame_time_sec,
     row.a_crop_url,
+    [row.a_x, row.a_y, row.a_w, row.a_h],
   );
   const b = side(
     row.evidence_items_lab_comparisons_b_evidence_idToevidence_items?.title,
@@ -598,6 +611,7 @@ function historyView(row: HistoryRow) {
     row.b_post_id,
     row.b_frame_time_sec,
     row.b_crop_url,
+    [row.b_x, row.b_y, row.b_w, row.b_h],
   );
   return {
     comparison_id: row.comparison_id.toString(),

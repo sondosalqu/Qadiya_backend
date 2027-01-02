@@ -3,6 +3,8 @@ import { HttpError } from "../utils/HttpError.js";
 import { toPublicUrl } from "./storage.service.js";
 import { isPictureFile } from "./ocr.service.js";
 import type { RegionInput } from "../validators/admin-regions.validator.js";
+import { withDraftCase, type Tx } from "./draft-guard.service.js";
+import { checkVersion, versionOf } from "./draft-version.service.js";
 
 
 const CONTAINER = /^(DEV|DOC|BOOK|CCTV)-/;
@@ -46,6 +48,26 @@ const regionSelect = {
   clue_id: true,
   min_overlap: true,
 } as const;
+
+// the version of the regions of one image: what the database holds, never the labels of the page
+function regionsVersion(rows: RegionRow[]) {
+  return versionOf("regions:v1", {
+    regions: [...rows]
+      .sort((a, b) => (a.region_id < b.region_id ? -1 : a.region_id > b.region_id ? 1 : 0))
+      .map((r) => ({
+        id: r.region_id.toString(),
+        type: r.region_type,
+        x: String(r.x),
+        y: String(r.y),
+        w: String(r.w),
+        h: String(r.h),
+        details: r.observed_details,
+        text: r.revealed_text,
+        clue: r.clue_id?.toString() ?? null,
+        overlap: String(r.min_overlap),
+      })),
+  });
+}
 
 function toDto(r: RegionRow) {
   const { title, description } = splitDetails(r.observed_details);
@@ -101,10 +123,10 @@ export async function caseRegions(caseId: bigint) {
   ]);
 
   const codeOf = new Map(clues.map((c) => [c.clue_id, c.code]));
-  const onScene = (id: bigint) => regions.filter((r) => r.scene_id === id).map(toDto);
-  const onFile = (id: bigint) => regions.filter((r) => r.evidence_id === id).map(toDto);
-
-  const onPost = (id: bigint) => regions.filter((r) => r.post_id === id).map(toDto);
+  const rowsOf = (pick: (r: (typeof regions)[number]) => boolean) => regions.filter(pick);
+  const onScene = (id: bigint) => rowsOf((r) => r.scene_id === id);
+  const onFile = (id: bigint) => rowsOf((r) => r.evidence_id === id);
+  const onPost = (id: bigint) => rowsOf((r) => r.post_id === id);
   // digital evidence and objects have a picture to draw on only when their file is one (a screenshot, a photo)
   const drawable = files.filter((f) => !["digital", "object"].includes(f.media_type) || isPictureFile(f.file_url));
 
@@ -115,7 +137,8 @@ export async function caseRegions(caseId: bigint) {
       scene_id: s.scene_id.toString(),
       title: s.title,
       image_url: toPublicUrl(s.image_url),
-      regions: onScene(s.scene_id),
+      regions: onScene(s.scene_id).map(toDto),
+      version: regionsVersion(onScene(s.scene_id)),
     })),
     files: drawable.map((f) => ({
       evidence_id: f.evidence_id.toString(),
@@ -125,7 +148,8 @@ export async function caseRegions(caseId: bigint) {
       image_url: f.media_type === "video" ? null : toPublicUrl(f.file_url),
       has_file: !!f.file_url,
       container_code: f.container_clue_id ? (codeOf.get(f.container_clue_id) ?? null) : null,
-      regions: onFile(f.evidence_id),
+      regions: onFile(f.evidence_id).map(toDto),
+      version: regionsVersion(onFile(f.evidence_id)),
     })),
     posts: posts.map((p) => ({
       post_id: p.post_id.toString(),
@@ -133,7 +157,8 @@ export async function caseRegions(caseId: bigint) {
       author: p.persons.full_name,
       caption: p.caption,
       image_url: toPublicUrl(p.image_url),
-      regions: onPost(p.post_id),
+      regions: onPost(p.post_id).map(toDto),
+      version: regionsVersion(onPost(p.post_id)),
     })),
   };
 }
@@ -167,9 +192,12 @@ async function loadTarget(target: Target) {
 }
 
 
-export async function saveRegions(target: Target, input: RegionInput[]) {
+/**
+ * Saves all the regions of one image. Only while the case is a draft, and only over the version the admin opened:
+ * the case row is locked, the version is checked and everything is written in one transaction (withDraftCase).
+ */
+export async function saveRegions(target: Target, input: RegionInput[], ifMatch: string | undefined) {
   const { caseId, where } = await loadTarget(target);
-
 
   if (target.kind === "scene" && input.some((r) => r.region_type === "text")) {
     throw new HttpError(422, "Text regions belong on files, not on the scene", "TEXT_ON_SCENE");
@@ -177,47 +205,10 @@ export async function saveRegions(target: Target, input: RegionInput[]) {
   if (target.kind === "post" && input.some((r) => r.region_type === "text")) {
     throw new HttpError(422, "Text regions belong on files, not on a post", "TEXT_ON_POST");
   }
-
-
-  const clueIds = [...new Set(input.flatMap((r) => (r.clue_id ? [r.clue_id] : [])))];
-  const clues = await prisma.clues.findMany({
-    where: { case_id: caseId, clue_id: { in: clueIds } },
-    select: { clue_id: true, code: true },
-  });
-  if (clues.length !== clueIds.length) {
-    throw new HttpError(422, "A region is linked to a clue from another case", "CLUE_NOT_IN_CASE");
-  }
-  const codeOf = new Map(clues.map((c) => [c.clue_id, c.code]));
   for (const r of input) {
-    const code = r.clue_id ? codeOf.get(r.clue_id) : undefined;
-    if (code && CONTAINER.test(code) && target.kind === "post") {
-      throw new HttpError(422, `${code} is opened on a scene, so a post cannot hold it`, "CONTAINER_ON_POST");
-    }
-    if (code && CONTAINER.test(code) && r.region_type !== "area") {
-      throw new HttpError(422, `${code} opens something, so its region must be an Area`, "CONTAINER_NOT_AREA");
-    }
     if (r.region_type === "text" && !r.revealed_text.trim()) {
       throw new HttpError(422, "Every Text region needs its correct text", "TEXT_WITHOUT_VALUE");
     }
-  }
-
-  const existing = await prisma.image_regions.findMany({ where, select: { region_id: true } });
-  const existingIds = new Set(existing.map((r) => r.region_id));
-  for (const r of input) {
-    if (r.region_id && !existingIds.has(r.region_id)) {
-      throw new HttpError(422, "A region does not belong to this image", "REGION_NOT_HERE");
-    }
-  }
-  const keep = new Set(input.flatMap((r) => (r.region_id ? [r.region_id] : [])));
-
-  // deleting a region deletes the Lab pairs that use it (ON DELETE CASCADE): never without saying so
-  // (a published case is refused below, by the database, whatever the change is)
-  const gone = [...existingIds].filter((id) => !keep.has(id));
-  const used = gone.length
-    ? await prisma.comparison_rules.count({ where: { cases: { publish_status: "draft" }, OR: [{ region_a_id: { in: gone } }, { region_b_id: { in: gone } }] } })
-    : 0;
-  if (used) {
-    throw new HttpError(409, "A region you removed is part of a Lab comparison. Delete the comparison first", "REGION_IN_COMPARISON");
   }
 
   const data = (r: RegionInput) => ({
@@ -232,17 +223,57 @@ export async function saveRegions(target: Target, input: RegionInput[]) {
     min_overlap: Math.round(r.min_overlap * 100) / 100,
   });
 
-  await prisma.$transaction([
-    prisma.image_regions.deleteMany({
-      where: { ...where, region_id: { in: gone } },
-    }),
-    ...input
-      .filter((r) => r.region_id)
-      .map((r) => prisma.image_regions.update({ where: { region_id: r.region_id! }, data: data(r) })),
-    ...input
-      .filter((r) => !r.region_id)
-      .map((r) =>
-        prisma.image_regions.create({
+  const readRows = (tx: Tx) => tx.image_regions.findMany({ where, select: regionSelect, orderBy: { region_id: "asc" } });
+
+  return withDraftCase(
+    caseId,
+    async (tx) => {
+      const rows = await readRows(tx);
+      const now = regionsVersion(rows);
+      await checkVersion(ifMatch, now, "The regions of this image", () => ({ regions: rows.map(toDto), version: now }));
+
+      const clueIds = [...new Set(input.flatMap((r) => (r.clue_id ? [r.clue_id] : [])))];
+      const clues = await tx.clues.findMany({
+        where: { case_id: caseId, clue_id: { in: clueIds } },
+        select: { clue_id: true, code: true },
+      });
+      if (clues.length !== clueIds.length) {
+        throw new HttpError(422, "A region is linked to a clue from another case", "CLUE_NOT_IN_CASE");
+      }
+      const codeOf = new Map(clues.map((c) => [c.clue_id, c.code]));
+      for (const r of input) {
+        const code = r.clue_id ? codeOf.get(r.clue_id) : undefined;
+        if (code && CONTAINER.test(code) && target.kind === "post") {
+          throw new HttpError(422, `${code} is opened on a scene, so a post cannot hold it`, "CONTAINER_ON_POST");
+        }
+        if (code && CONTAINER.test(code) && r.region_type !== "area") {
+          throw new HttpError(422, `${code} opens something, so its region must be an Area`, "CONTAINER_NOT_AREA");
+        }
+      }
+
+      const existingIds = new Set(rows.map((r) => r.region_id));
+      for (const r of input) {
+        if (r.region_id && !existingIds.has(r.region_id)) {
+          throw new HttpError(422, "A region does not belong to this image", "REGION_NOT_HERE");
+        }
+      }
+      const keep = new Set(input.flatMap((r) => (r.region_id ? [r.region_id] : [])));
+
+      // deleting a region deletes the Lab pairs that use it (ON DELETE CASCADE): never without saying so
+      const gone = [...existingIds].filter((id) => !keep.has(id));
+      const used = gone.length
+        ? await tx.comparison_rules.count({ where: { OR: [{ region_a_id: { in: gone } }, { region_b_id: { in: gone } }] } })
+        : 0;
+      if (used) {
+        throw new HttpError(409, "A region you removed is part of a Lab comparison. Delete the comparison first", "REGION_IN_COMPARISON");
+      }
+
+      if (gone.length) await tx.image_regions.deleteMany({ where: { ...where, region_id: { in: gone } } });
+      for (const r of input.filter((x) => x.region_id)) {
+        await tx.image_regions.update({ where: { region_id: r.region_id! }, data: data(r) });
+      }
+      for (const r of input.filter((x) => !x.region_id)) {
+        await tx.image_regions.create({
           data: {
             case_id: caseId,
             scene_id: target.kind === "scene" ? target.id : null,
@@ -250,14 +281,12 @@ export async function saveRegions(target: Target, input: RegionInput[]) {
             post_id: target.kind === "post" ? target.id : null,
             ...data(r),
           },
-        }),
-      ),
-  ]);
+        });
+      }
 
-  const saved = await prisma.image_regions.findMany({
-    where,
-    select: regionSelect,
-    orderBy: { region_id: "asc" },
-  });
-  return { regions: saved.map(toDto) };
+      const saved = await readRows(tx);
+      return { regions: saved.map(toDto), version: regionsVersion(saved) };
+    },
+    "Regions",
+  );
 }
